@@ -30,10 +30,18 @@ with two messages of its own:
 
 `Refresh` follows Unity's Auto Refresh preference, unless its value is `force`.
 
+## Unity analyzers
+
+Generated projects include the `Microsoft.Unity.Analyzers` copy shipped in `Editor/Analyzers~`, so Unity
+message methods and serialized fields are not reported as unused without VS Code. When VS Code's Unity
+extension is installed too, the same analyzer is listed once; the bundled copy wins. Turn **Bundle Unity
+analyzers** off in External Tools to use only the VS Code copy.
+
 ## License
 
 App-owned code is under the Apache-2.0 license. The project generator and the connection are adapted
-from Unity's Visual Studio Editor package (MIT); see [Third Party Notices](Third%20Party%20Notices.md).
+from Unity's Visual Studio Editor package (MIT), and the bundled analyzer is from Microsoft.Unity.Analyzers
+(MIT); see [Third Party Notices](Third%20Party%20Notices.md).
 
 ## Development
 

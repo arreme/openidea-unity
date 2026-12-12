@@ -48,6 +48,9 @@ static class Program
 		Run(nameof(UpdatesOnlyTheAffectedProjectWhenAScriptIsAdded), UpdatesOnlyTheAffectedProjectWhenAScriptIsAdded);
 		Run(nameof(ListsUnityAnalyzersAndSourceGenerators), ListsUnityAnalyzersAndSourceGenerators);
 		Run(nameof(ListsTheVsCodeUnityExtensionsAnalyzers), ListsTheVsCodeUnityExtensionsAnalyzers);
+		Run(nameof(BundlesTheUnityAnalyzers), BundlesTheUnityAnalyzers);
+		Run(nameof(DeduplicatesTheBundledAnalyzerWithVsCode), DeduplicatesTheBundledAnalyzerWithVsCode);
+		Run(nameof(BundledAnalyzersCanBeDisabled), BundledAnalyzersCanBeDisabled);
 		Run(nameof(PicksTheNewestVsCodeUnityExtensionByVersion), PicksTheNewestVsCodeUnityExtensionByVersion);
 		Run(nameof(KeepsTheUncPrefixWhenCollapsingSeparators), KeepsTheUncPrefixWhenCollapsingSeparators);
 		Run(nameof(FindsAppImagesInAnyCaseAndSkipsUnreadableFolders), FindsAppImagesInAnyCaseAndSkipsUnreadableFolders);
@@ -167,6 +170,81 @@ static class Program
 		finally
 		{
 			Directory.Delete(Path.Combine(home, ".vscode"), true);
+		}
+	}
+
+	/// <summary>A package installation with the bundled analyzer next to the Editor sources.</summary>
+	static string NewPackageWithBundledAnalyzer()
+	{
+		var root = NewScratchFolder();
+		var analyzers = Directory.CreateDirectory(Path.Combine(root, "Editor", "Analyzers~")).FullName;
+		File.WriteAllText(Path.Combine(analyzers, OpenIdeaAnalyzers.FileName), "");
+		PackageInfo.ForAssembly = new PackageInfo { resolvedPath = root };
+		return root;
+	}
+
+	static void BundlesTheUnityAnalyzers()
+	{
+		var package = NewPackageWithBundledAnalyzer();
+		try
+		{
+			OpenIdeaAnalyzers.Enabled = true;
+			var root = NewProject(new ScriptCompilerOptions());
+			NewGenerator().Sync();
+			var project = File.ReadAllText(Path.Combine(root, "Assembly-CSharp.csproj"));
+			var bundled = Path.Combine(package, "Editor", "Analyzers~", OpenIdeaAnalyzers.FileName).NormalizePathSeparators();
+			Check(project.Contains($"<Analyzer Include=\"{bundled}\" />"), "the bundled analyzer is not listed:\n" + project);
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
+			OpenIdeaAnalyzers.Enabled = true;
+		}
+	}
+
+	static void DeduplicatesTheBundledAnalyzerWithVsCode()
+	{
+		var package = NewPackageWithBundledAnalyzer();
+		var home = Environment.GetEnvironmentVariable("HOME");
+		try
+		{
+			OpenIdeaAnalyzers.Enabled = true;
+			var analyzers = Directory.CreateDirectory(Path.Combine(home, ".vscode", "extensions", "visualstudiotoolsforunity.vstuc-1.2.1", "Analyzers")).FullName;
+			File.WriteAllText(Path.Combine(analyzers, OpenIdeaAnalyzers.FileName), "");
+			var root = NewProject(new ScriptCompilerOptions());
+			NewGenerator().Sync();
+			var project = File.ReadAllText(Path.Combine(root, "Assembly-CSharp.csproj"));
+			var listed = project.Split('\n')
+				.Where(line => line.Contains("<Analyzer Include=") && line.Contains(OpenIdeaAnalyzers.FileName))
+				.ToArray();
+			Check(listed.Length == 1, $"listed {OpenIdeaAnalyzers.FileName} {listed.Length} times:\n" + project);
+			var bundled = Path.Combine(package, "Editor", "Analyzers~", OpenIdeaAnalyzers.FileName).NormalizePathSeparators();
+			Check(listed[0].Contains(bundled), "the VS Code copy won over the bundled one");
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
+			OpenIdeaAnalyzers.Enabled = true;
+			Directory.Delete(Path.Combine(home, ".vscode"), true);
+		}
+	}
+
+	static void BundledAnalyzersCanBeDisabled()
+	{
+		var package = NewPackageWithBundledAnalyzer();
+		try
+		{
+			OpenIdeaAnalyzers.Enabled = false;
+			var root = NewProject(new ScriptCompilerOptions());
+			NewGenerator().Sync();
+			var project = File.ReadAllText(Path.Combine(root, "Assembly-CSharp.csproj"));
+			var bundled = Path.Combine(package, "Editor", "Analyzers~", OpenIdeaAnalyzers.FileName).NormalizePathSeparators();
+			Check(!project.Contains(bundled), "listed the bundled analyzer while disabled:\n" + project);
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
+			OpenIdeaAnalyzers.Enabled = true;
 		}
 	}
 
