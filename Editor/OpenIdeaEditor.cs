@@ -71,7 +71,7 @@ namespace OpenIdea.Unity.Editor
 			SettingsButton(ProjectGenerationFlag.PlayerAssemblies, "Player projects", "For each player project generate an additional csproj with the name 'project-player.csproj'");
 
 			var bundledAnalyzers = EditorGUILayout.Toggle(
-				new GUIContent("Bundle Unity analyzers", "Add the package's Microsoft.Unity.Analyzers so Unity messages are not reported unused without VS Code."),
+				new GUIContent("Bundle Unity analyzers", "Add the package's Microsoft.Unity.Analyzers so Unity messages are not reported unused without VS Code. When off and no Unity analyzer is installed, an IDE0051 fallback is written to .editorconfig."),
 				OpenIdeaAnalyzers.Enabled);
 			if (bundledAnalyzers != OpenIdeaAnalyzers.Enabled)
 			{

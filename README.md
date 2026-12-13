@@ -40,6 +40,10 @@ message methods and serialized fields are not reported as unused without VS Code
 extension is installed too, the same analyzer is listed once; the bundled copy wins. Turn **Bundle Unity
 analyzers** off in External Tools to use only the VS Code copy.
 
+With the bundled copy off and no VS Code extension, the package adds an `IDE0051` fallback section to the
+project-root `.editorconfig`, so Unity message methods are not reported unused there either. It removes the
+section again once a Unity analyzer is active, and it never changes a rule you wrote.
+
 ## License
 
 App-owned code is under the Apache-2.0 license. The project generator and the connection are adapted

@@ -161,6 +161,16 @@ namespace OpenIdea.Unity.Editor
 			}
 
 			OnGeneratedCSProjectFiles();
+
+			OpenIdeaEditorConfig.Sync(ProjectDirectory, UnityAnalyzersSuppressUnusedMembers());
+		}
+
+		/// <summary>True when the package injects a Unity analyzer that suppresses IDE0051 precisely.</summary>
+		static bool UnityAnalyzersSuppressUnusedMembers()
+		{
+			if (OpenIdeaAnalyzers.Enabled && OpenIdeaAnalyzers.BundledPath() != null)
+				return true;
+			return VsCodeUnityAnalyzers().Length > 0;
 		}
 
 		public bool HasSolutionBeenGenerated()
