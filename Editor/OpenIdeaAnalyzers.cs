@@ -1,6 +1,5 @@
 using System.IO;
 using UnityEditor;
-using UnityEditor.PackageManager;
 
 namespace OpenIdea.Unity.Editor
 {
@@ -24,7 +23,7 @@ namespace OpenIdea.Unity.Editor
 		/// <summary>The bundled analyzer, or null when this installation doesn't ship it.</summary>
 		internal static string BundledPath()
 		{
-			var package = PackageInfo.FindForAssembly(typeof(OpenIdeaEditor).Assembly);
+			var package = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(OpenIdeaEditor).Assembly);
 			var root = package?.resolvedPath;
 			if (string.IsNullOrEmpty(root))
 				return null;
