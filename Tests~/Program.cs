@@ -46,6 +46,7 @@ static class Program
 		// A home without VS Code, so the developer's own extensions never leak into the output.
 		Environment.SetEnvironmentVariable("HOME", NewScratchFolder());
 		Run(nameof(GeneratesTheFixtureProjects), GeneratesTheFixtureProjects);
+		Run(nameof(PreservesExternalProjectsWhenMigratingToSlnx), PreservesExternalProjectsWhenMigratingToSlnx);
 		Run(nameof(DeclaresTheUnity7VersionSymbol), DeclaresTheUnity7VersionSymbol);
 		Run(nameof(UpdatesOnlyTheAffectedProjectWhenAScriptIsAdded), UpdatesOnlyTheAffectedProjectWhenAScriptIsAdded);
 		Run(nameof(ListsUnityAnalyzersAndSourceGenerators), ListsUnityAnalyzersAndSourceGenerators);
@@ -147,6 +148,40 @@ static class Program
 		}
 		Check(!File.Exists(Path.Combine(root, "unity-app.sln")), "the .sln next to the .slnx was not removed");
 		Check(!Directory.Exists(Path.Combine(root, ".vscode")), "wrote .vscode");
+	}
+
+	/// <summary>
+	/// A hand-maintained .sln may list projects outside the Unity root. Moving to .slnx must keep them,
+	/// or the first sync silently drops the user's solution entries.
+	/// </summary>
+	static void PreservesExternalProjectsWhenMigratingToSlnx()
+	{
+		var root = NewProject();
+		var legacy = Path.Combine(root, "unity-app.sln");
+		File.WriteAllText(legacy, string.Join("\r\n", new[]
+		{
+			"Microsoft Visual Studio Solution File, Format Version 12.00",
+			"# Visual Studio 15",
+			"Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"External\", \"tools\\External.csproj\", \"{11111111-1111-1111-1111-111111111111}\"",
+			"EndProject",
+			"Project(\"{2150E333-8FDC-42A3-9474-1A3956D46DE8}\") = \"Docs\", \"Docs\", \"{22222222-2222-2222-2222-222222222222}\"",
+			"EndProject",
+			"Global",
+			"EndGlobal",
+			"",
+		}));
+
+		NewGenerator().Sync();
+
+		var solutionFile = Path.Combine(root, "unity-app.slnx");
+		var solution = File.ReadAllText(solutionFile);
+		Check(solution.Contains("External.csproj"), "the external project was dropped when the .sln became .slnx:\n" + solution);
+		Check(!solution.Contains("Docs"), "a solution folder was written as a project:\n" + solution);
+		Check(!File.Exists(legacy), "the .sln next to the .slnx was not removed");
+
+		// Later syncs have no .sln to read: the .slnx itself must keep the project.
+		NewGenerator().Sync();
+		Check(File.ReadAllText(solutionFile) == solution, "the next sync changed the migrated .slnx:\n" + File.ReadAllText(solutionFile));
 	}
 
 	/// <summary>
