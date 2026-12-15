@@ -91,6 +91,13 @@ namespace OpenIdea.Unity.Editor
 		/// </param>
 		public bool SyncIfNeeded(IEnumerable<string> affectedFiles, IEnumerable<string> reimportedFiles)
 		{
+			MsBuildPipeline.Invalidate();
+			if (MsBuildPipeline.Strategy == ProjectGenerationStrategy.ConsumeOnly)
+			{
+				MsBuildPipeline.CleanupStaleGeneratedProjects(ProjectDirectory);
+				return false;
+			}
+
 			if (!OpenIdeaSettings.FixGeneratedProjects)
 				return false;
 
@@ -152,6 +159,13 @@ namespace OpenIdea.Unity.Editor
 
 		public void Sync()
 		{
+			MsBuildPipeline.Invalidate();
+			if (MsBuildPipeline.Strategy == ProjectGenerationStrategy.ConsumeOnly)
+			{
+				MsBuildPipeline.CleanupStaleGeneratedProjects(ProjectDirectory);
+				return;
+			}
+
 			SetupProjectSupportedExtensions();
 
 			(m_AssemblyNameProvider as AssemblyNameProvider)?.ResetPackageInfoCache();

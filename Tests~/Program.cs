@@ -68,6 +68,9 @@ static class Program
 		Run(nameof(MenuRegeneratesProjectFilesAndUpdatesEditorConfig), MenuRegeneratesProjectFilesAndUpdatesEditorConfig);
 		Run(nameof(MenuOpensPackageDocumentation), MenuOpensPackageDocumentation);
 		Run(nameof(ShowsInstallationAndMsBuildMessages), ShowsInstallationAndMsBuildMessages);
+		Run(nameof(DetectsMsBuildPipelineAndItsFallbacks), DetectsMsBuildPipelineAndItsFallbacks);
+		Run(nameof(CleansOnlyStaleGeneratedFilesSafely), CleansOnlyStaleGeneratedFilesSafely);
+		Run(nameof(RuntimeMsBuildModeIsConsumeOnlyAndCleansStaleProjects), RuntimeMsBuildModeIsConsumeOnlyAndCleansStaleProjects);
 		Run(nameof(PicksTheNewestVsCodeUnityExtensionByVersion), PicksTheNewestVsCodeUnityExtensionByVersion);
 		Run(nameof(KeepsTheUncPrefixWhenCollapsingSeparators), KeepsTheUncPrefixWhenCollapsingSeparators);
 		Run(nameof(FindsAppImagesInAnyCaseAndSkipsUnreadableFolders), FindsAppImagesInAnyCaseAndSkipsUnreadableFolders);
@@ -733,6 +736,249 @@ static class Program
 		Check(msbuild.MsBuildExplanation == OpenIdeaSettingsPage.MsBuildConsumeOnlyMessage, "the MSBuild explanation differs from the displayed message");
 		Check(msbuild.MsBuildExplanation.Contains("consume-only") && msbuild.MsBuildExplanation.Contains(".csproj") && msbuild.MsBuildExplanation.Contains("analyzers"),
 			"the MSBuild explanation is not consume-only: " + msbuild.MsBuildExplanation);
+	}
+
+	static void DetectsMsBuildPipelineAndItsFallbacks()
+	{
+		var root = NewScratchFolder();
+		Directory.CreateDirectory(Path.Combine(root, "ProjectSettings"));
+		var settings = Path.Combine(root, "ProjectSettings", "EditorSettings.asset");
+		var entryProject = Path.Combine(root, MsBuildPipeline.EntryPointProject);
+		var msBuildDirectory = Path.Combine(root, "Library", "MSBuild");
+
+		var inactive = MsBuildPipeline.Detect(root);
+		Check(!inactive.IsActive && inactive.Source == MsBuildPipelineSource.None, "a clean project was detected as MSBuild");
+
+		File.WriteAllText(settings, "EditorSettings:\n  m_EnableMSBuildCompilationPipeline: 1\n");
+		var enabled = MsBuildPipeline.Detect(root);
+		Check(enabled.IsActive && enabled.Source == MsBuildPipelineSource.EditorSettings, "EditorSettings did not enable MSBuild mode");
+		Check(enabled.Strategy == ProjectGenerationStrategy.ConsumeOnly, "MSBuild mode did not select the consume-only strategy");
+
+		File.WriteAllText(entryProject, "");
+		Directory.CreateDirectory(msBuildDirectory);
+		File.WriteAllText(settings, "EditorSettings:\n  m_EnableMSBuildCompilationPipeline: 0\n");
+		Check(!MsBuildPipeline.Detect(root).IsActive, "an explicit EditorSettings false was overridden by old stage files");
+
+		File.WriteAllText(settings, "EditorSettings:\n  m_OtherSetting: 1\n");
+		var byEntryPoint = MsBuildPipeline.Detect(root);
+		Check(byEntryPoint.IsActive && byEntryPoint.Source == MsBuildPipelineSource.EntryPointProject,
+			"Main.EntryPoint.csproj was not a fallback signal");
+		File.Delete(entryProject);
+		var byDirectory = MsBuildPipeline.Detect(root);
+		Check(byDirectory.IsActive && byDirectory.Source == MsBuildPipelineSource.MsBuildDirectory,
+			"Library/MSBuild was not a fallback signal");
+		File.Delete(settings);
+		Check(MsBuildPipeline.Detect(root).Source == MsBuildPipelineSource.MsBuildDirectory, "the fallback changed when EditorSettings.asset was absent");
+
+		Check(MsBuildPipeline.TryReadEditorSettingsFlag("  m_EnableMSBuildCompilationPipeline: true\n", out var flag) && flag,
+			"a true setting was not recognized");
+		Check(MsBuildPipeline.TryReadEditorSettingsFlag("  m_EnableMSBuildCompilationPipeline: 0\n", out flag) && !flag,
+			"a false setting was not recognized");
+		Check(!MsBuildPipeline.TryReadEditorSettingsFlag("  m_OtherSetting: 1\n", out _),
+			"an unrelated setting was taken for the MSBuild switch");
+
+		var cacheRoot = NewScratchFolder();
+		Directory.CreateDirectory(Path.Combine(cacheRoot, "Assets"));
+		Directory.CreateDirectory(Path.Combine(cacheRoot, "ProjectSettings"));
+		Application.dataPath = Path.Combine(cacheRoot, "Assets");
+		MsBuildPipeline.Invalidate();
+		try
+		{
+			Check(!MsBuildPipeline.IsEnabled, "cached mode enabled without a signal");
+			File.WriteAllText(Path.Combine(cacheRoot, "ProjectSettings", "EditorSettings.asset"),
+				"EditorSettings:\n  m_EnableMSBuildCompilationPipeline: 1\n");
+			Check(!MsBuildPipeline.IsEnabled, "the cached detection changed before invalidation");
+
+			EditorApplication.NotifyProjectChanged();
+			Check(MsBuildPipeline.IsEnabled && MsBuildPipeline.Source == MsBuildPipelineSource.EditorSettings,
+				"projectChanged did not invalidate the cached detection");
+			Check(MsBuildPipeline.CleanupStaleGeneratedProjects().Removed.Length == 0, "cleanup ran on files that were not present");
+
+			File.Delete(Path.Combine(cacheRoot, "ProjectSettings", "EditorSettings.asset"));
+			MsBuildPipeline.Invalidate();
+			Check(!MsBuildPipeline.IsEnabled, "explicit invalidation did not clear the cache");
+		}
+		finally
+		{
+			MsBuildPipeline.Invalidate();
+		}
+	}
+
+	static void CleansOnlyStaleGeneratedFilesSafely()
+	{
+		const string marker = "<UnityProjectGenerator>Package</UnityProjectGenerator>";
+		var root = NewScratchFolder();
+		var projectName = Path.GetFileName(root);
+		Directory.CreateDirectory(Path.Combine(root, "Tools"));
+		File.WriteAllText(Path.Combine(root, "Generated.csproj"), "<Project>" + marker + "</Project>");
+		File.WriteAllText(Path.Combine(root, "OtherGenerated.csproj"), "<Project>" + marker + "</Project>");
+		File.WriteAllText(Path.Combine(root, "User.csproj"), "<Project><PropertyGroup /></Project>");
+		File.WriteAllText(Path.Combine(root, MsBuildPipeline.EntryPointProject), "<Project>" + marker + "</Project>");
+		File.WriteAllText(Path.Combine(root, "Assembly-CSharp.gen.csproj"), "<Project>" + marker + "</Project>");
+		File.WriteAllText(Path.Combine(root, "Tools", "Nested.csproj"), "<Project>" + marker + "</Project>");
+		File.WriteAllText(Path.Combine(root, projectName + ".slnx"), string.Join("\r\n", new[]
+		{
+			"<Solution>",
+			"  <Project Path=\"Generated.csproj\" />",
+			"  <Project Path=\"OtherGenerated.csproj\" />",
+			"</Solution>",
+			"",
+		}));
+
+		var result = MsBuildPipeline.CleanupStaleGeneratedProjects(root);
+		Check(result.Changed, "no stale generated files were removed");
+		Check(result.Removed.Contains("Generated.csproj") && result.Removed.Contains("OtherGenerated.csproj")
+			&& result.Removed.Contains(projectName + ".slnx"),
+			"the generated projects/solution were not removed: " + string.Join(", ", result.Removed));
+		Check(!File.Exists(Path.Combine(root, "Generated.csproj")) && !File.Exists(Path.Combine(root, "OtherGenerated.csproj"))
+			&& !File.Exists(Path.Combine(root, projectName + ".slnx")),
+			"a removed generated file still exists");
+		foreach (var kept in new[] { "User.csproj", MsBuildPipeline.EntryPointProject, "Assembly-CSharp.gen.csproj", Path.Combine("Tools", "Nested.csproj") })
+			Check(File.Exists(Path.Combine(root, kept)), kept + " was deleted");
+		Check(result.Kept.Contains("User.csproj") && result.Kept.Contains(MsBuildPipeline.EntryPointProject)
+			&& result.Kept.Contains("Assembly-CSharp.gen.csproj"), "kept files were not reported");
+		Check(File.ReadAllText(Path.Combine(root, MsBuildPipeline.EntryPointProject)).Contains(marker), "Main.EntryPoint.csproj was modified");
+
+		var second = MsBuildPipeline.CleanupStaleGeneratedProjects(root);
+		Check(!second.Changed, "a second cleanup removed more files: " + string.Join(", ", second.Removed));
+
+		// A solution that references a user/external project must be left alone.
+		var customRoot = NewScratchFolder();
+		var customName = Path.GetFileName(customRoot);
+		File.WriteAllText(Path.Combine(customRoot, "Generated.csproj"), "<Project>" + marker + "</Project>");
+		var customSolution = Path.Combine(customRoot, customName + ".slnx");
+		var customSolutionText = string.Join("\r\n", new[]
+		{
+			"<Solution>",
+			"  <Project Path=\"Generated.csproj\" />",
+			"  <Project Path=\"Tools/External.csproj\" />",
+			"</Solution>",
+			"",
+		});
+		File.WriteAllText(customSolution, customSolutionText);
+		var customResult = MsBuildPipeline.CleanupStaleGeneratedProjects(customRoot);
+		Check(customResult.Removed.SequenceEqual(new[] { "Generated.csproj" }), "the generated project was not cleaned next to a custom solution");
+		Check(File.ReadAllText(customSolution) == customSolutionText, "a solution with an external project was changed");
+
+		// A hand-written solution and project are never removed.
+		var userRoot = NewScratchFolder();
+		var userName = Path.GetFileName(userRoot);
+		File.WriteAllText(Path.Combine(userRoot, "User.csproj"), "<Project />");
+		var userSolution = Path.Combine(userRoot, userName + ".slnx");
+		File.WriteAllText(userSolution, "<Solution>\r\n  <Project Path=\"User.csproj\" />\r\n</Solution>\r\n");
+		var userResult = MsBuildPipeline.CleanupStaleGeneratedProjects(userRoot);
+		Check(!userResult.Changed && File.Exists(Path.Combine(userRoot, "User.csproj")) && File.Exists(userSolution),
+			"a user-authored project/solution was touched");
+
+		// A legacy generated .sln is cleaned, while one with an external project is kept.
+		var legacyRoot = NewScratchFolder();
+		var legacyName = Path.GetFileName(legacyRoot);
+		File.WriteAllText(Path.Combine(legacyRoot, "Legacy.csproj"), "<Project>" + marker + "</Project>");
+		var legacySolution = Path.Combine(legacyRoot, legacyName + ".sln");
+		File.WriteAllText(legacySolution, string.Join("\r\n", new[]
+		{
+			"Microsoft Visual Studio Solution File, Format Version 12.00",
+			"Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Legacy\", \"Legacy.csproj\", \"{11111111-1111-1111-1111-111111111111}\"",
+			"EndProject",
+			"",
+		}));
+		var legacyResult = MsBuildPipeline.CleanupStaleGeneratedProjects(legacyRoot);
+		Check(legacyResult.Removed.Contains("Legacy.csproj") && legacyResult.Removed.Contains(legacyName + ".sln"),
+			"a generated legacy solution/project was not removed");
+		Check(!File.Exists(legacySolution), "the generated legacy solution still exists");
+
+		File.WriteAllText(Path.Combine(legacyRoot, "Legacy.csproj"), "<Project>" + marker + "</Project>");
+		File.WriteAllText(legacySolution, string.Join("\r\n", new[]
+		{
+			"Microsoft Visual Studio Solution File, Format Version 12.00",
+			"Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Legacy\", \"Legacy.csproj\", \"{11111111-1111-1111-1111-111111111111}\"",
+			"EndProject",
+			"Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"External\", \"tools\\External.csproj\", \"{22222222-2222-2222-2222-222222222222}\"",
+			"EndProject",
+			"",
+		}));
+		var externalResult = MsBuildPipeline.CleanupStaleGeneratedProjects(legacyRoot);
+		Check(externalResult.Removed.SequenceEqual(new[] { "Legacy.csproj" }) && File.Exists(legacySolution),
+			"a legacy solution with an external project was removed");
+	}
+
+	static void RuntimeMsBuildModeIsConsumeOnlyAndCleansStaleProjects()
+	{
+		var previousFix = OpenIdeaSettings.FixGeneratedProjects;
+		var previousAnalyzers = OpenIdeaSettings.AnalyzerSetEnabled;
+		try
+		{
+			OpenIdeaSettings.FixGeneratedProjects = true;
+			OpenIdeaSettings.AnalyzerSetEnabled = true;
+			PackageInfo.ForAssembly = null;
+			var root = NewProject(new ScriptCompilerOptions());
+			var generator = NewGenerator();
+			generator.Sync();
+			Check(File.Exists(Path.Combine(root, "Assembly-CSharp.csproj")), "the initial legacy project was not generated");
+			Check(File.Exists(Path.Combine(root, "unity-app.slnx")), "the initial legacy solution was not generated");
+
+			var userProject = Path.Combine(root, "User.csproj");
+			File.WriteAllText(userProject, "<Project>user</Project>");
+			var userSolution = Path.Combine(root, "Manual.slnx");
+			File.WriteAllText(userSolution, "<Solution>\r\n  <Project Path=\"User.csproj\" />\r\n</Solution>\r\n");
+			var editorConfig = Path.Combine(root, ".editorconfig");
+			File.WriteAllText(editorConfig, "root = true\n");
+			var entryPoint = Path.Combine(root, MsBuildPipeline.EntryPointProject);
+			File.WriteAllText(entryPoint, "<Project />");
+
+			Directory.CreateDirectory(Path.Combine(root, "ProjectSettings"));
+			File.WriteAllText(Path.Combine(root, "ProjectSettings", "EditorSettings.asset"),
+				"EditorSettings:\n  m_EnableMSBuildCompilationPipeline: 1\n");
+			MsBuildPipeline.Invalidate();
+
+			Check(OpenIdeaSettingsPage.MsBuildConsumeOnly, "runtime MSBuild mode was not consume-only");
+			var view = OpenIdeaSettingsPage.Capture(root);
+			Check(view.MsBuildConsumeOnly && view.MsBuildExplanation == OpenIdeaSettingsPage.MsBuildConsumeOnlyMessage,
+				"the settings page did not show the runtime MSBuild consume-only message");
+			Check(!OpenIdeaMenu.CanRegenerateProjectFiles(), "regeneration stayed enabled in runtime MSBuild mode");
+			Check(!OpenIdeaMenu.CanUpdateEditorConfig(), "the .editorconfig update stayed enabled in runtime MSBuild mode");
+			Check(!OpenIdeaAnalyzers.SuppressUnusedMembers(), "analyzers suppress members in runtime MSBuild mode");
+
+			var update = OpenIdeaSettingsPage.UpdateEditorConfig(root);
+			Check(!update.Success && update.Message == OpenIdeaSettingsPage.MsBuildConsumeOnlyMessage,
+				"an explicit .editorconfig update ran in runtime MSBuild mode: " + update.Message);
+			Check(File.ReadAllText(editorConfig) == "root = true\n", "the .editorconfig was modified in runtime MSBuild mode");
+
+			generator.Sync();
+			Check(!File.Exists(Path.Combine(root, "Assembly-CSharp.csproj")), "a generated project was not cleaned in runtime MSBuild mode");
+			Check(!File.Exists(Path.Combine(root, "Game.Core.csproj")) && !File.Exists(Path.Combine(root, "unity-app.slnx")),
+				"a stale generated project/solution was left behind in runtime MSBuild mode");
+			Check(File.ReadAllText(userProject) == "<Project>user</Project>" && File.Exists(userSolution),
+				"a user project/solution was removed in runtime MSBuild mode");
+			Check(File.Exists(entryPoint), "Unity's entry point project was removed");
+			Check(File.ReadAllText(editorConfig) == "root = true\n", "Sync modified .editorconfig in runtime MSBuild mode");
+			Check(!generator.SyncIfNeeded(new[] { "Assets/Scripts/Enemy.cs" }, new string[0]),
+				"SyncIfNeeded claimed to sync in runtime MSBuild mode");
+
+			// The editor's sync entry points also clean stale files without generating replacements.
+			var editor = new OpenIdeaEditor();
+			foreach (var entry in new[] { "StaleFromSyncAll.csproj", "StaleFromSyncIfNeeded.csproj" })
+				File.WriteAllText(Path.Combine(root, entry), "<Project><UnityProjectGenerator>Package</UnityProjectGenerator></Project>");
+			editor.SyncAll();
+			Check(!File.Exists(Path.Combine(root, "StaleFromSyncAll.csproj")), "SyncAll did not clean a stale generated project");
+			editor.SyncIfNeeded(new string[0], new string[0], new string[0], new string[0], new string[0]);
+			Check(!File.Exists(Path.Combine(root, "StaleFromSyncIfNeeded.csproj")), "SyncIfNeeded did not clean a stale generated project");
+
+			File.WriteAllText(Path.Combine(root, "StaleFromRegenerate.csproj"),
+				"<Project><UnityProjectGenerator>Package</UnityProjectGenerator></Project>");
+			OpenIdeaEditor.RegenerateProjectFiles();
+			Check(!File.Exists(Path.Combine(root, "StaleFromRegenerate.csproj")), "RegenerateProjectFiles did not clean a stale generated project");
+			Check(!editor.OpenProject("Assets/Textures/Grass.png", -1, -1), "consume-only OpenProject claimed a texture");
+			Check(File.ReadAllText(userProject) == "<Project>user</Project>", "the user project was modified");
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
+			OpenIdeaSettings.FixGeneratedProjects = previousFix;
+			OpenIdeaSettings.AnalyzerSetEnabled = previousAnalyzers;
+			OpenIdeaSettingsPage.ResetEditorConfigStatus();
+			MsBuildPipeline.Invalidate();
+		}
 	}
 
 	static void PicksTheNewestVsCodeUnityExtensionByVersion()

@@ -53,14 +53,7 @@ namespace OpenIdea.Unity.Editor
 		static string s_EditorConfigStatus = string.Empty;
 		static bool s_EditorConfigStatusWarning;
 
-		internal static bool MsBuildConsumeOnly
-		{
-#if UNITY_MSBUILD_ENABLED
-			get => true;
-#else
-			get => false;
-#endif
-		}
+		internal static bool MsBuildConsumeOnly => MsBuildPipeline.Strategy == ProjectGenerationStrategy.ConsumeOnly;
 
 		internal static string EditorConfigStatus => s_EditorConfigStatus;
 
@@ -83,7 +76,8 @@ namespace OpenIdea.Unity.Editor
 			string installation = null,
 			bool? msBuildConsumeOnly = null)
 		{
-			var consumeOnly = msBuildConsumeOnly ?? MsBuildConsumeOnly;
+			var consumeOnly = msBuildConsumeOnly
+				?? (string.IsNullOrEmpty(projectRoot) ? MsBuildConsumeOnly : MsBuildPipeline.Detect(projectRoot).IsActive);
 			var installPath = installation ?? CodeEditor.CurrentEditorInstallation;
 			var analyzers = OpenIdeaAnalyzers.AvailableAnalyzers()
 				.Select(analyzer => new OpenIdeaAnalyzerState(
@@ -122,6 +116,14 @@ namespace OpenIdea.Unity.Editor
 #if !UNITY_MSBUILD_ENABLED
 		internal static OpenIdeaEditorConfig.UpdateResult UpdateEditorConfig(string projectRoot = null)
 		{
+			if (MsBuildPipeline.IsEnabled)
+			{
+				var consumed = new OpenIdeaEditorConfig.UpdateResult(false, false, MsBuildConsumeOnlyMessage);
+				s_EditorConfigStatus = consumed.Message;
+				s_EditorConfigStatusWarning = true;
+				return consumed;
+			}
+
 			var root = projectRoot ?? ProjectDirectory();
 			var result = OpenIdeaEditorConfig.Update(root, OpenIdeaAnalyzers.SuppressUnusedMembers());
 			s_EditorConfigStatus = result.Message;

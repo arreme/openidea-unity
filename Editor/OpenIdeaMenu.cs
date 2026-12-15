@@ -33,7 +33,10 @@ namespace OpenIdea.Unity.Editor
 		static void OpenDocumentationMenuCommand() => OpenDocumentation();
 
 		internal static bool CanRegenerateProjectFiles()
-			=> !OpenIdeaSettingsPage.MsBuildConsumeOnly && !string.IsNullOrEmpty(OpenIdeaSettingsPage.ProjectDirectory());
+		{
+			MsBuildPipeline.Invalidate();
+			return !OpenIdeaSettingsPage.MsBuildConsumeOnly && !string.IsNullOrEmpty(OpenIdeaSettingsPage.ProjectDirectory());
+		}
 
 		internal static bool CanUpdateEditorConfig() => CanRegenerateProjectFiles();
 

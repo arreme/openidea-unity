@@ -107,6 +107,8 @@ namespace OpenIdea.Unity.Editor
 #if UNITY_MSBUILD_ENABLED
 			return false;
 #else
+			if (MsBuildPipeline.IsEnabled)
+				return false;
 			if (IsInjected(FileName))
 				return true;
 			return ProjectGeneration.VsCodeUnityAnalyzers().Length > 0;

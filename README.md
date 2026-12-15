@@ -46,7 +46,10 @@ analyzer below it. Any analyzer DLL placed in `Editor/Analyzers~` appears there 
 
 Turn **Fix generated projects** off to stop rewriting generated `.csproj` files and injecting analyzers
 altogether. The External Tools page also shows the detected installation, warns when its binary is missing,
-and explains that Unity's MSBuild pipeline is consume-only. Use **Update .editorconfig** to run the
+and explains that Unity's MSBuild pipeline is consume-only. The package detects that experimental pipeline
+at runtime from `ProjectSettings/EditorSettings.asset`, with `Main.EntryPoint.csproj` and `Library/MSBuild`
+as fallbacks: in that mode it generates nothing and removes only its own stale generated projects and
+solutions, never user files or Unity's generated projects. Use **Update .editorconfig** to run the
 `.editorconfig` synchronization explicitly and see its result.
 
 With the bundled copy off and no VS Code extension, the package adds an `IDE0051` fallback section to the

@@ -200,6 +200,8 @@ namespace UnityEditor
 		public static bool isPaused { get; set; }
 		public static bool isCompiling { get; set; }
 		public static bool isPlayingOrWillChangePlaymode => isPlaying;
+		public static event Action projectChanged;
+		public static void NotifyProjectChanged() => projectChanged?.Invoke();
 		public static int Steps;
 		public static void Step() => Steps++;
 		public static void Quit() => quitting?.Invoke();

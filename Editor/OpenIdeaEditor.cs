@@ -34,9 +34,16 @@ namespace OpenIdea.Unity.Editor
 		/// <summary>Regenerates the solution and project files, as the External Tools button and menu entry do.</summary>
 		internal static void RegenerateProjectFiles()
 		{
+			MsBuildPipeline.Invalidate();
 #if !UNITY_MSBUILD_ENABLED
-			Generator.Sync();
+			if (MsBuildPipeline.Strategy != ProjectGenerationStrategy.ConsumeOnly)
+			{
+				Generator.Sync();
+				return;
+			}
 #endif
+			if (MsBuildPipeline.Strategy == ProjectGenerationStrategy.ConsumeOnly)
+				MsBuildPipeline.CleanupStaleGeneratedProjects();
 		}
 
 		public CodeEditor.Installation[] Installations => Discovery.Installations();
@@ -74,6 +81,12 @@ namespace OpenIdea.Unity.Editor
 #if UNITY_MSBUILD_ENABLED
 			EditorGUILayout.HelpBox(OpenIdeaSettingsPage.MsBuildConsumeOnlyMessage, UnityEditor.MessageType.Info);
 #else
+			if (view.MsBuildConsumeOnly)
+			{
+				EditorGUILayout.HelpBox(OpenIdeaSettingsPage.MsBuildConsumeOnlyMessage, UnityEditor.MessageType.Info);
+				return;
+			}
+
 			var fixGeneratedProjects = EditorGUILayout.Toggle(
 				new GUIContent("Fix generated projects", "Rewrite generated .csproj files and inject the selected analyzers. Turn off to leave generated project files untouched."),
 				view.FixGeneratedProjects);
@@ -158,35 +171,58 @@ namespace OpenIdea.Unity.Editor
 
 		public void SyncIfNeeded(string[] addedFiles, string[] deletedFiles, string[] movedFiles, string[] movedFromFiles, string[] importedFiles)
 		{
+			MsBuildPipeline.Invalidate();
+			var consumeOnly = MsBuildPipeline.Strategy == ProjectGenerationStrategy.ConsumeOnly;
 #if !UNITY_MSBUILD_ENABLED
-			Generator.SyncIfNeeded(addedFiles.Union(deletedFiles).Union(movedFiles).Union(movedFromFiles), importedFiles);
+			if (!consumeOnly)
+			{
+				Generator.SyncIfNeeded(addedFiles.Union(deletedFiles).Union(movedFiles).Union(movedFromFiles), importedFiles);
+				return;
+			}
 #endif
+			if (consumeOnly)
+				MsBuildPipeline.CleanupStaleGeneratedProjects();
 		}
 
 		public void SyncAll()
 		{
+			MsBuildPipeline.Invalidate();
+			var consumeOnly = MsBuildPipeline.Strategy == ProjectGenerationStrategy.ConsumeOnly;
 #if !UNITY_MSBUILD_ENABLED
-			Generator.Sync();
+			if (!consumeOnly)
+			{
+				Generator.Sync();
+				return;
+			}
 #endif
+			if (consumeOnly)
+				MsBuildPipeline.CleanupStaleGeneratedProjects();
 		}
 
 		public bool OpenProject(string path, int line, int column)
 		{
 			var projectDirectory = FileUtility.GetAbsolutePath(System.IO.Path.GetDirectoryName(Application.dataPath));
+			var consumeOnly = MsBuildPipeline.Strategy == ProjectGenerationStrategy.ConsumeOnly;
 #if !UNITY_MSBUILD_ENABLED
-			// Unity opens other files (textures, scenes) with their default application.
-			if (!string.IsNullOrEmpty(path) && !Generator.IsSupportedFile(path))
-				return false;
-			if (!Generator.HasSolutionBeenGenerated())
-				Generator.Sync();
-#else
-			if (!string.IsNullOrEmpty(path) && !IsScriptOrProjectFile(path))
-				return false;
+			if (!consumeOnly)
+			{
+				// Unity opens other files (textures, scenes) with their default application.
+				if (!string.IsNullOrEmpty(path) && !Generator.IsSupportedFile(path))
+					return false;
+				if (!Generator.HasSolutionBeenGenerated())
+					Generator.Sync();
+				return Launcher.Open(CodeEditor.CurrentEditorInstallation, projectDirectory, path, line, column);
+			}
 #endif
+			if (consumeOnly)
+			{
+				if (!string.IsNullOrEmpty(path) && !IsScriptOrProjectFile(path))
+					return false;
+				MsBuildPipeline.CleanupStaleGeneratedProjects();
+			}
 			return Launcher.Open(CodeEditor.CurrentEditorInstallation, projectDirectory, path, line, column);
 		}
 
-#if UNITY_MSBUILD_ENABLED
 		static bool IsScriptOrProjectFile(string path)
 		{
 			var extension = System.IO.Path.GetExtension(path).TrimStart('.');
@@ -196,6 +232,5 @@ namespace OpenIdea.Unity.Editor
 				|| EditorSettings.projectGenerationBuiltinExtensions.Contains(extension, System.StringComparer.OrdinalIgnoreCase)
 				|| EditorSettings.projectGenerationUserExtensions.Contains(extension, System.StringComparer.OrdinalIgnoreCase);
 		}
-#endif
 	}
 }
