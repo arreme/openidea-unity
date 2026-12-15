@@ -8,6 +8,13 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CodeActions;
+using Microsoft.CodeAnalysis.CodeRefactorings;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Text;
+using OpenIdea.Unity.Analyzers;
 using OpenIdea.Unity.Editor;
 using Unity.CodeEditor;
 using UnityEditor;
@@ -56,6 +63,10 @@ static class Program
 		Run(nameof(BundlesTheUnityAnalyzers), BundlesTheUnityAnalyzers);
 		Run(nameof(DeduplicatesTheBundledAnalyzerWithVsCode), DeduplicatesTheBundledAnalyzerWithVsCode);
 		Run(nameof(BundledAnalyzersCanBeDisabled), BundledAnalyzersCanBeDisabled);
+		Run(nameof(ShipsAndInjectsTheAsmdefNamespaceRefactoring), ShipsAndInjectsTheAsmdefNamespaceRefactoring);
+		Run(nameof(ComputesAsmdefNamespaces), ComputesAsmdefNamespaces);
+		Run(nameof(ComputesPackageAsmdefNamespaces), ComputesPackageAsmdefNamespaces);
+		Run(nameof(OffersAsmdefNamespaceRefactorings), OffersAsmdefNamespaceRefactorings);
 		Run(nameof(WritesTheEditorConfigFallbackWithoutAUnityAnalyzer), WritesTheEditorConfigFallbackWithoutAUnityAnalyzer);
 		Run(nameof(RemovesTheEditorConfigFallbackWhenTheBundledAnalyzerIsActive), RemovesTheEditorConfigFallbackWhenTheBundledAnalyzerIsActive);
 		Run(nameof(LeavesAUserConfiguredEditorConfigRuleAlone), LeavesAUserConfiguredEditorConfigRuleAlone);
@@ -401,6 +412,184 @@ static class Program
 		{
 			OpenIdeaAnalyzers.Enabled = true;
 		}
+	}
+
+	static string WriteFile(string root, string relativePath, string content)
+	{
+		var path = Path.Combine(root, relativePath);
+		Directory.CreateDirectory(Path.GetDirectoryName(path));
+		File.WriteAllText(path, content);
+		return path;
+	}
+
+	static void ShipsAndInjectsTheAsmdefNamespaceRefactoring()
+	{
+		const string analyzerFileName = "OpenIdea.Analyzers.dll";
+		var shipped = Path.Combine(PackageRoot, "Editor", "Analyzers~", analyzerFileName);
+		Check(File.Exists(shipped), "the package does not ship " + analyzerFileName);
+
+		var package = NewScratchFolder();
+		var analyzers = Directory.CreateDirectory(Path.Combine(package, "Editor", "Analyzers~")).FullName;
+		File.WriteAllText(Path.Combine(analyzers, analyzerFileName), "");
+		File.WriteAllText(Path.Combine(analyzers, OpenIdeaAnalyzers.FileName), "");
+		PackageInfo.ForAssembly = new PackageInfo { resolvedPath = package };
+		try
+		{
+			OpenIdeaSettings.FixGeneratedProjects = true;
+			OpenIdeaAnalyzers.Enabled = true;
+			OpenIdeaSettings.SetAnalyzerEnabled(OpenIdeaAnalyzers.FileName, true);
+			OpenIdeaSettings.SetAnalyzerEnabled(analyzerFileName, true);
+
+			var root = NewProject(new ScriptCompilerOptions());
+			var generator = NewGenerator();
+			generator.Sync();
+			var projectPath = Path.Combine(root, "Assembly-CSharp.csproj");
+			var refactorings = Path.Combine(package, "Editor", "Analyzers~", analyzerFileName).NormalizePathSeparators();
+			var project = File.ReadAllText(projectPath);
+			Check(project.Contains($"<Analyzer Include=\"{refactorings}\" />"), "the asmdef refactoring is not listed:\n" + project);
+
+			OpenIdeaSettings.SetAnalyzerEnabled(analyzerFileName, false);
+			generator.Sync();
+			project = File.ReadAllText(projectPath);
+			Check(!project.Contains(refactorings), "an unchecked asmdef refactoring was still injected:\n" + project);
+
+			OpenIdeaSettings.SetAnalyzerEnabled(analyzerFileName, true);
+			OpenIdeaAnalyzers.Enabled = false;
+			generator.Sync();
+			project = File.ReadAllText(projectPath);
+			Check(!project.Contains(refactorings), "the asmdef refactoring was injected while the analyzer set was disabled:\n" + project);
+			Check(!project.Contains(OpenIdeaAnalyzers.FileName), "listed the Unity analyzer while disabled:\n" + project);
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
+			OpenIdeaSettings.FixGeneratedProjects = true;
+			OpenIdeaAnalyzers.Enabled = true;
+			OpenIdeaSettings.SetAnalyzerEnabled(OpenIdeaAnalyzers.FileName, true);
+			OpenIdeaSettings.SetAnalyzerEnabled(analyzerFileName, true);
+		}
+	}
+
+	static void ComputesAsmdefNamespaces()
+	{
+		var root = NewScratchFolder();
+		var asmdef = WriteFile(root, "Assets/Core/Game.Core.asmdef", "{\n  \"name\": \"Game.Core\",\n  \"rootNamespace\": \"Example.Game\"\n}\n");
+		var health = Path.Combine(root, "Assets/Core/Health.cs");
+		var resolved = AsmdefNamespaceResolver.FindForSourceFile(health);
+		Check(resolved != null, "no asmdef found for a script beside it");
+		Check(resolved.AsmdefPath == asmdef, "wrong asmdef path: " + resolved.AsmdefPath);
+		Check(resolved.RootNamespace == "Example.Game", "wrong rootNamespace: " + resolved.RootNamespace);
+		Check(resolved.ExpectedNamespace == "Example.Game", "wrong expected namespace: " + resolved.ExpectedNamespace);
+		Check(AsmdefNamespaceResolver.ComputeExpectedNamespace(Path.Combine(root, "Assets/Core"), "Example.Game",
+			Path.Combine(root, "Assets/Core/My Folder/123 Thing/File.cs")) == "Example.Game.My_Folder._123_Thing",
+			"folder names were not converted to valid namespace identifiers");
+
+		var nested = Path.Combine(root, "Assets/Core/Units/Enemy.cs");
+		Check(AsmdefNamespaceResolver.FindForSourceFile(nested).ExpectedNamespace == "Example.Game.Units",
+			"subfolders below the asmdef were not appended");
+
+		// The nearest asmdef owns the script, not an ancestor's.
+		WriteFile(root, "Assets/Core/Units/Units.asmdef", "{ \"name\": \"Units\", \"rootNamespace\": \"Example.Units\" }");
+		Check(AsmdefNamespaceResolver.FindForSourceFile(nested).ExpectedNamespace == "Example.Units",
+			"did not pick the nearest asmdef");
+
+		// Without a rootNamespace the asmdef-relative folders are the namespace.
+		var legacyRoot = NewScratchFolder();
+		WriteFile(legacyRoot, "Assets/Legacy/Legacy.asmdef", "{ \"name\": \"Legacy\" }");
+		Check(AsmdefNamespaceResolver.FindForSourceFile(Path.Combine(legacyRoot, "Assets/Legacy/Sub/Thing.cs")).ExpectedNamespace == "Sub",
+			"asmdef-relative path was not used without a rootNamespace");
+		Check(AsmdefNamespaceResolver.FindForSourceFile(Path.Combine(legacyRoot, "Assets/Legacy/Thing.cs")).ExpectedNamespace == "",
+			"a script beside a rootless asmdef should have no expected namespace");
+
+		var orphan = WriteFile(NewScratchFolder(), "Assets/Scripts/Orphan.cs", "class Orphan {}");
+		Check(AsmdefNamespaceResolver.FindForSourceFile(orphan) == null, "an asmdef was found outside any assembly");
+
+		var escapedRoot = NewScratchFolder();
+		WriteFile(escapedRoot, "Assets/Escaped/Escaped.asmdef", "{ \"name\": \"Escaped\", \"rootNamespace\": \"Escaped\\u002eName\" }");
+		Check(AsmdefNamespaceResolver.FindForSourceFile(Path.Combine(escapedRoot, "Assets/Escaped/A.cs")).ExpectedNamespace == "Escaped.Name",
+			"JSON escapes in rootNamespace were not decoded");
+	}
+
+	static void ComputesPackageAsmdefNamespaces()
+	{
+		var root = NewScratchFolder();
+		WriteFile(root, "Packages/com.example.tool/Runtime/Example.Tool.asmdef",
+			"{ \"name\": \"Example.Tool\", \"rootNamespace\": \"Example.Tool\" }");
+		var direct = Path.Combine(root, "Packages/com.example.tool/Runtime/ToolBehaviour.cs");
+		var nested = Path.Combine(root, "Packages/com.example.tool/Runtime/Internal/ToolBehaviour.cs");
+
+		var resolved = AsmdefNamespaceResolver.FindForSourceFile(direct);
+		Check(resolved != null && resolved.ExpectedNamespace == "Example.Tool",
+			"package source got the wrong namespace: " + resolved?.ExpectedNamespace);
+		Check(!resolved.ExpectedNamespace.Contains("Packages") && !resolved.ExpectedNamespace.Contains("com.example.tool"),
+			"the package folder leaked into the namespace: " + resolved.ExpectedNamespace);
+		Check(AsmdefNamespaceResolver.FindForSourceFile(nested).ExpectedNamespace == "Example.Tool.Internal",
+			"package subfolder got the wrong namespace");
+	}
+
+	static List<CodeAction> NamespaceRefactorings(string filePath, string source, out DocumentId documentId)
+	{
+		using var workspace = new AdhocWorkspace();
+		var projectId = ProjectId.CreateNewId();
+		documentId = DocumentId.CreateNewId(projectId);
+		var solution = workspace.CurrentSolution
+			.AddProject(projectId, "TestProject", "TestProject", LanguageNames.CSharp)
+			.WithProjectParseOptions(projectId, new CSharpParseOptions(LanguageVersion.CSharp9))
+			.AddDocument(documentId, Path.GetFileName(filePath), SourceText.From(source), filePath: filePath);
+		workspace.TryApplyChanges(solution);
+		var document = workspace.CurrentSolution.GetDocument(documentId);
+		var actions = new List<CodeAction>();
+		var provider = new AsmdefNamespaceRefactoringProvider();
+		var context = new CodeRefactoringContext(document, new TextSpan(0, source.Length), actions.Add, CancellationToken.None);
+		provider.ComputeRefactoringsAsync(context).GetAwaiter().GetResult();
+		return actions;
+	}
+
+	static string ApplyCodeAction(CodeAction action, DocumentId documentId)
+	{
+		var operations = action.GetOperationsAsync(CancellationToken.None).GetAwaiter().GetResult();
+		var apply = operations.OfType<ApplyChangesOperation>().Single();
+		var document = apply.ChangedSolution.GetDocument(documentId);
+		return document.GetTextAsync(CancellationToken.None).GetAwaiter().GetResult().ToString();
+	}
+
+	static void OffersAsmdefNamespaceRefactorings()
+	{
+		var root = NewScratchFolder();
+		WriteFile(root, "Assets/Core/Game.Core.asmdef", "{ \"name\": \"Game.Core\", \"rootNamespace\": \"Example.Game\" }");
+		var path = Path.Combine(root, "Assets/Core/Health.cs");
+
+		const string withoutNamespace = "using System;\n\npublic class Health\n{\n}\n";
+		var actions = NamespaceRefactorings(path, withoutNamespace, out var documentId);
+		Check(actions.Count == 1, $"expected one refactoring, got {actions.Count}");
+		Check(actions[0].Title == "Add namespace 'Example.Game' (asmdef)", "wrong add title: " + actions[0].Title);
+		var added = ApplyCodeAction(actions[0], documentId);
+		Check(added == "using System;\n\nnamespace Example.Game\n{\n    public class Health\n    {\n    }\n}\n", "added formatting: " + added.Replace("\r", "\\r").Replace("\n", "\\n"));
+		Check(added.Contains("namespace Example.Game"), "the namespace was not added:\n" + added);
+		Check(added.Contains("public class Health"), "the type was lost:\n" + added);
+		Check(added.IndexOf("using System;", StringComparison.Ordinal) < added.IndexOf("namespace Example.Game", StringComparison.Ordinal),
+			"usings moved inside the namespace:\n" + added);
+
+		const string wrongNamespace = "namespace Wrong\n{\n    public class Health\n    {\n    }\n}\n";
+		actions = NamespaceRefactorings(path, wrongNamespace, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring, got {actions.Count}");
+		Check(actions[0].Title == "Change namespace to 'Example.Game' (asmdef)", "wrong change title: " + actions[0].Title);
+		var changed = ApplyCodeAction(actions[0], documentId);
+		Check(changed.Contains("namespace Example.Game") && !changed.Contains("namespace Wrong"), "the namespace was not changed:\n" + changed);
+
+		const string correctNamespace = "namespace Example.Game\n{\n    public class Health\n    {\n    }\n}\n";
+		Check(NamespaceRefactorings(path, correctNamespace, out _).Count == 0, "offered an action for the expected namespace");
+
+		var orphan = WriteFile(NewScratchFolder(), "Assets/Scripts/Orphan.cs", withoutNamespace);
+		Check(NamespaceRefactorings(orphan, withoutNamespace, out _).Count == 0, "offered an action without an asmdef");
+
+		// Package sources use the same asmdef-based namespace instead of Packages/com.example.tool.
+		WriteFile(root, "Packages/com.example.tool/Runtime/Example.Tool.asmdef",
+			"{ \"name\": \"Example.Tool\", \"rootNamespace\": \"Example.Tool\" }");
+		var packagePath = Path.Combine(root, "Packages/com.example.tool/Runtime/Internal/ToolBehaviour.cs");
+		actions = NamespaceRefactorings(packagePath, "public class ToolBehaviour {}\n", out _);
+		Check(actions.Count == 1 && actions[0].Title == "Add namespace 'Example.Tool.Internal' (asmdef)",
+			"package source did not offer the asmdef namespace");
 	}
 
 	static void PersistsSettingsAndDescribesTheSettingsPage()

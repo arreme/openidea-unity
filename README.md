@@ -56,6 +56,16 @@ With the bundled copy off and no VS Code extension, the package adds an `IDE0051
 project-root `.editorconfig`, so Unity message methods are not reported unused there either. It removes the
 section again once a Unity analyzer is active, and it never changes a rule you wrote.
 
+## Namespace refactorings
+
+The package also ships an `OpenIdea.Analyzers` refactoring provider next to the bundled Unity analyzer in
+`Editor/Analyzers~`, so it is discovered and controlled by the same analyzer-set, per-analyzer and
+**Fix generated projects** toggles. It derives a script's namespace from the nearest `.asmdef`: the asmdef's
+`rootNamespace` followed by the folders below the asmdef directory. Package sources under `Packages/...`
+therefore get their real namespace instead of the repository folder path. The provider offers **Add
+namespace '…' (asmdef)** when a file has no namespace and **Change namespace to '…' (asmdef)** when its
+namespace differs, and offers nothing when it already matches.
+
 ## License
 
 App-owned code is under the Apache-2.0 license. The project generator and the connection are adapted
