@@ -67,6 +67,9 @@ static class Program
 		Run(nameof(ReadsCscRspWarningOptions), ReadsCscRspWarningOptions);
 		Run(nameof(KeepsDefaultWarningPolicyWithoutCscRsp), KeepsDefaultWarningPolicyWithoutCscRsp);
 		Run(nameof(ReadsBareAndDisabledWarningsAsErrors), ReadsBareAndDisabledWarningsAsErrors);
+		Run(nameof(ReadsCscRspNullableForms), ReadsCscRspNullableForms);
+		Run(nameof(ReadsCscRspBareNoWarn), ReadsCscRspBareNoWarn);
+		Run(nameof(FallsBackToCSharp9ForUnknownLanguageVersion), FallsBackToCSharp9ForUnknownLanguageVersion);
 		Run(nameof(BundlesTheUnityAnalyzers), BundlesTheUnityAnalyzers);
 		Run(nameof(DeduplicatesTheBundledAnalyzerWithVsCode), DeduplicatesTheBundledAnalyzerWithVsCode);
 		Run(nameof(BundledAnalyzersCanBeDisabled), BundledAnalyzersCanBeDisabled);
@@ -275,6 +278,20 @@ static class Program
 		const string path = "Assets/csc.rsp";
 		CompilationPipeline.ResponseFiles[path] = new ResponseFileData { OtherArguments = arguments };
 		return new ScriptCompilerOptions { ResponseFiles = new[] { path } };
+	}
+
+	static string ProjectWithCscRsp(params string[] arguments)
+	{
+		try
+		{
+			var root = NewProject(CscRsp(arguments));
+			NewGenerator().Sync();
+			return File.ReadAllText(Path.Combine(root, "Assembly-CSharp.csproj"));
+		}
+		finally
+		{
+			CompilationPipeline.ResponseFiles.Clear();
+		}
 	}
 
 	static void ReadsCscRspWarningOptions()
@@ -1766,6 +1783,49 @@ dotnet_diagnostic.OI0003.severity = error
 			OpenIdeaSettingsPage.ResetEditorConfigStatus();
 			MsBuildPipeline.Invalidate();
 		}
+	}
+
+	static void ReadsCscRspNullableForms()
+	{
+		var bare = ProjectWithCscRsp("-nullable");
+		Check(bare.Contains("<Nullable>enable</Nullable>"), "bare -nullable did not enable nullable:\n" + bare);
+
+		var plus = ProjectWithCscRsp("-nullable+");
+		Check(plus.Contains("<Nullable>enable</Nullable>"), "-nullable+ did not enable nullable:\n" + plus);
+
+		var minus = ProjectWithCscRsp("-nullable-");
+		Check(minus.Contains("<Nullable>disable</Nullable>"), "-nullable- did not disable nullable:\n" + minus);
+
+		foreach (var value in new[] { "enable", "disable", "warnings", "annotations" })
+		{
+			var project = ProjectWithCscRsp("-nullable:" + value);
+			Check(project.Contains($"<Nullable>{value}</Nullable>"), $"-nullable:{value} changed:\n" + project);
+		}
+	}
+
+	static void ReadsCscRspBareNoWarn()
+	{
+		var bare = ProjectWithCscRsp("-nowarn");
+		Check(bare.Contains("<WarningLevel>0</WarningLevel>"), "bare -nowarn did not suppress all warnings:\n" + bare);
+		Check(bare.Contains("<NoWarn>0169;USG0001</NoWarn>"), "bare -nowarn changed the default NoWarn:\n" + bare);
+
+		var codes = ProjectWithCscRsp("-nowarn:CS0618;CS0168");
+		Check(codes.Contains("<NoWarn>0169;USG0001;CS0618;CS0168</NoWarn>"), "-nowarn codes were not merged:\n" + codes);
+		Check(!codes.Contains("<WarningLevel>"), "-nowarn codes suppressed all warnings:\n" + codes);
+	}
+
+	static void FallsBackToCSharp9ForUnknownLanguageVersion()
+	{
+		foreach (var languageVersion in new[] { null, "unknown" })
+		{
+			var root = NewProject(new ScriptCompilerOptions { LanguageVersion = languageVersion });
+			NewGenerator().Sync();
+			var project = File.ReadAllText(Path.Combine(root, "Assembly-CSharp.csproj"));
+			Check(project.Contains("<LangVersion>9.0</LangVersion>"), $"unknown language version {languageVersion ?? "<null>"} did not fall back to 9.0:\n" + project);
+		}
+
+		var overrideProject = ProjectWithCscRsp("-langversion:7.3");
+		Check(overrideProject.Contains("<LangVersion>7.3</LangVersion>"), "-langversion from csc.rsp was not kept:\n" + overrideProject);
 	}
 
 	static void PicksTheNewestVsCodeUnityExtensionByVersion()

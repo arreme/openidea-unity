@@ -602,7 +602,17 @@ namespace OpenIdea.Unity.Editor
 
 		internal string GetNullable(ResponseFileData[] responseFileData)
 		{
-			return GetOtherArguments(responseFileData, "nullable").FirstOrDefault() ?? string.Empty;
+			foreach (var (key, value) in CompilerArguments(responseFileData))
+			{
+				if (key.Equals("nullable", StringComparison.OrdinalIgnoreCase))
+					return string.IsNullOrEmpty(value) ? "enable" : value;
+				if (key.Equals("nullable+", StringComparison.OrdinalIgnoreCase))
+					return "enable";
+				if (key.Equals("nullable-", StringComparison.OrdinalIgnoreCase))
+					return "disable";
+			}
+
+			return string.Empty;
 		}
 
 		internal string GetLangVersion(Assembly assembly, ResponseFileData[] responseFileData)
@@ -686,6 +696,12 @@ namespace OpenIdea.Unity.Editor
 			var level = string.Empty;
 			foreach (var (key, value) in CompilerArguments(responseFileData))
 			{
+				if (key.Equals("nowarn", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(value))
+				{
+					level = "0";
+					continue;
+				}
+
 				if (!key.Equals("warn", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(value))
 					continue;
 
