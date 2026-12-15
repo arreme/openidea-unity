@@ -76,6 +76,25 @@ The same `OpenIdea.Analyzers` assembly also provides nullable C# refactorings:
 - **Initialize with null-forgiving operator** adds `= null!` to uninitialized non-nullable reference
   fields, locals and auto-properties. Declarations that already have an initializer are left alone.
 
+## Hot-path allocation analyzer
+
+The same `OpenIdea.Analyzers` assembly contains a Roslyn analyzer for Unity's per-frame message
+methods (`Update`, `FixedUpdate`, `LateUpdate` and `OnGUI`). It reports three allocations, all Info
+severity by default:
+
+- `OI0001` — delegate or lambda allocation (lambdas, anonymous methods and method-group conversions).
+- `OI0002` — `foreach` over an interface-typed enumerable.
+- `OI0003` — boxing conversion of a value type.
+
+Code outside those methods is not reported. Configure or suppress each rule in `.editorconfig`:
+
+```ini
+[*.cs]
+dotnet_diagnostic.OI0001.severity = warning
+dotnet_diagnostic.OI0002.severity = none
+dotnet_diagnostic.OI0003.severity = error
+```
+
 ## License
 
 App-owned code is under the Apache-2.0 license. The project generator and the connection are adapted

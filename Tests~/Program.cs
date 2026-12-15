@@ -2,10 +2,13 @@
 // Exit code 0 when every check passes.
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
@@ -13,6 +16,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CodeActions;
 using Microsoft.CodeAnalysis.CodeRefactorings;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.Text;
 using OpenIdea.Unity.Analyzers;
 using OpenIdea.Unity.Editor;
@@ -69,6 +73,11 @@ static class Program
 		Run(nameof(OffersAsmdefNamespaceRefactorings), OffersAsmdefNamespaceRefactorings);
 		Run(nameof(MakesTypesNullable), MakesTypesNullable);
 		Run(nameof(InitializesWithNullForgivingOperator), InitializesWithNullForgivingOperator);
+		Run(nameof(ReportsHotPathAllocationPatterns), ReportsHotPathAllocationPatterns);
+		Run(nameof(IgnoresAllocationsOutsideHotPathMethods), IgnoresAllocationsOutsideHotPathMethods);
+		Run(nameof(IgnoresNonAllocatingCodeInHotPathMethods), IgnoresNonAllocatingCodeInHotPathMethods);
+		Run(nameof(HotPathAllocationRulesAreConfigurable), HotPathAllocationRulesAreConfigurable);
+		Run(nameof(ShipsTheHotPathAllocationAnalyzer), ShipsTheHotPathAllocationAnalyzer);
 		Run(nameof(WritesTheEditorConfigFallbackWithoutAUnityAnalyzer), WritesTheEditorConfigFallbackWithoutAUnityAnalyzer);
 		Run(nameof(RemovesTheEditorConfigFallbackWhenTheBundledAnalyzerIsActive), RemovesTheEditorConfigFallbackWhenTheBundledAnalyzerIsActive);
 		Run(nameof(LeavesAUserConfiguredEditorConfigRuleAlone), LeavesAUserConfiguredEditorConfigRuleAlone);
@@ -775,6 +784,319 @@ static class Program
 		actions = NullableRefactorings(provider, projectNullable, SpanOf(projectNullable, "_name"), NullableContextOptions.Enable, out documentId);
 		Check(actions.Count == 1, $"expected one refactoring with project nullable enabled, got {actions.Count}");
 		Check(ApplyCodeAction(actions[0], documentId).Contains("private string _name = null!;"), "project nullable context was not honored");
+	}
+
+	static List<Diagnostic> AnalyzeHotPathAllocations(string source, string editorConfig = null)
+	{
+		var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.CSharp9),
+			path: "/tmp/OpenIdeaHotPathTest/Test.cs");
+		var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
+		if (editorConfig != null)
+			options = options.WithSyntaxTreeOptionsProvider(new EditorConfigOptionsProvider(editorConfig));
+		var references = new[]
+		{
+			typeof(object),
+			typeof(Action),
+			typeof(IEnumerable<>),
+			typeof(List<>),
+			typeof(System.Collections.IEnumerable),
+			typeof(System.Collections.IList),
+		}.Select(type => type.Assembly.Location).Distinct().Select(path => MetadataReference.CreateFromFile(path));
+		var compilation = CSharpCompilation.Create("HotPathTest", new[] { tree }, references, options);
+		var errors = compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();
+		Check(errors.Length == 0, "test source does not compile: " + string.Join("\n", errors.Select(d => d.ToString())));
+		var analyzer = new HotPathAllocationAnalyzer();
+		return compilation.WithAnalyzers(ImmutableArray.Create<DiagnosticAnalyzer>(analyzer))
+			.GetAnalyzerDiagnosticsAsync().GetAwaiter().GetResult().ToList();
+	}
+
+	sealed class EditorConfigOptionsProvider : SyntaxTreeOptionsProvider
+	{
+		readonly AnalyzerConfigSet _config;
+
+		public EditorConfigOptionsProvider(string text)
+		{
+			_config = AnalyzerConfigSet.Create(ImmutableArray.Create(
+				AnalyzerConfig.Parse(text, "/tmp/OpenIdeaHotPathTest/.editorconfig")));
+		}
+
+		public override GeneratedKind IsGenerated(SyntaxTree tree, CancellationToken cancellationToken) => GeneratedKind.NotGenerated;
+
+		public override bool TryGetDiagnosticValue(SyntaxTree tree, string diagnosticId, CancellationToken cancellationToken, out ReportDiagnostic severity)
+		{
+			return _config.GetOptionsForSourcePath(tree.FilePath).TreeOptions.TryGetValue(diagnosticId.ToLowerInvariant(), out severity);
+		}
+
+		public override bool TryGetGlobalDiagnosticValue(string diagnosticId, CancellationToken cancellationToken, out ReportDiagnostic severity)
+		{
+			return _config.GlobalConfigOptions.TreeOptions.TryGetValue(diagnosticId.ToLowerInvariant(), out severity);
+		}
+	}
+
+	static string DescribeDiagnostics(IEnumerable<Diagnostic> diagnostics)
+	{
+		return string.Join("; ", diagnostics.Select(d => $"{d.Id} {d.Severity} {d.GetMessage()} @ {d.Location.GetLineSpan().StartLinePosition}"));
+	}
+
+	static void CheckDiagnosticCount(IEnumerable<Diagnostic> diagnostics, string id, int expected)
+	{
+		var actual = diagnostics.Count(d => d.Id == id);
+		Check(actual == expected, $"expected {expected} {id} diagnostic(s), got {actual}: {DescribeDiagnostics(diagnostics)}");
+	}
+
+	static void ReportsHotPathAllocationPatterns()
+	{
+		const string source = @"
+using System;
+using System.Collections.Generic;
+
+interface ISequence
+{
+    IEnumerator<int> GetEnumerator();
+}
+
+class Sample
+{
+    Action _cached;
+    object _boxed;
+    List<int> _list = new List<int>();
+    ISequence _sequence;
+
+    static void Helper() { }
+    IEnumerable<int> Values() => new List<int>();
+
+    void Update()
+    {
+        Action a = () => { };
+        foreach (var item in (IEnumerable<int>)_list) { }
+        object boxed = 42;
+    }
+
+    void FixedUpdate()
+    {
+        _cached = delegate { };
+        IList<int> list = _list;
+        foreach (var item in list) { }
+        _boxed = 3.14;
+    }
+
+    void LateUpdate()
+    {
+        Action b = Helper;
+        IEnumerable<int> values = Values();
+        foreach (var value in values) { }
+        IComparable comparable = 7;
+    }
+
+    void OnGUI()
+    {
+        Func<int, int> f = x => x + 1;
+        foreach (var value in Values()) { }
+        foreach (var value in _sequence) { }
+        object boxed = (object)5;
+    }
+}
+";
+		var diagnostics = AnalyzeHotPathAllocations(source);
+		CheckDiagnosticCount(diagnostics, HotPathAllocationAnalyzer.DelegateAllocationId, 4);
+		CheckDiagnosticCount(diagnostics, HotPathAllocationAnalyzer.InterfaceForeachId, 5);
+		CheckDiagnosticCount(diagnostics, HotPathAllocationAnalyzer.BoxingId, 4);
+		foreach (var diagnostic in diagnostics)
+		{
+			Check(diagnostic.Severity == DiagnosticSeverity.Info, $"{diagnostic.Id} is not Info: {diagnostic.Severity}");
+			Check(diagnostic.DefaultSeverity == DiagnosticSeverity.Info, $"{diagnostic.Id} default severity is not Info: {diagnostic.DefaultSeverity}");
+		}
+		var messages = string.Join("\n", diagnostics.Select(d => d.GetMessage()));
+		foreach (var method in new[] { "Update", "FixedUpdate", "LateUpdate", "OnGUI" })
+			Check(messages.Contains("'" + method + "'"), $"no diagnostic named the hot-path method {method}:\n{messages}");
+	}
+
+	static void IgnoresAllocationsOutsideHotPathMethods()
+	{
+		const string source = @"
+using System;
+using System.Collections.Generic;
+
+class Sample
+{
+    Action _field = () => { };
+    object _boxed = 1;
+
+    void Start()
+    {
+        Action a = () => { };
+        Action b = delegate { };
+        foreach (var item in (IEnumerable<int>)new List<int>()) { }
+        object boxed = 42;
+        IComparable comparable = 7;
+    }
+
+    void UpdateSomething()
+    {
+        Action a = () => { };
+        foreach (var item in (IEnumerable<int>)new List<int>()) { }
+        object boxed = 42;
+    }
+
+    void update()
+    {
+        Action a = () => { };
+        foreach (var item in (IEnumerable<int>)new List<int>()) { }
+        object boxed = 42;
+    }
+
+    void Awake()
+    {
+        Func<int> f = () => 1;
+        object boxed = 2;
+    }
+
+    Sample()
+    {
+        Action a = () => { };
+        object boxed = 1;
+    }
+
+    int Property
+    {
+        get
+        {
+            object boxed = 1;
+            return 0;
+        }
+    }
+}
+";
+		var diagnostics = AnalyzeHotPathAllocations(source);
+		Check(diagnostics.Count == 0, "reported allocations outside hot-path methods: " + DescribeDiagnostics(diagnostics));
+	}
+
+	static void IgnoresNonAllocatingCodeInHotPathMethods()
+	{
+		const string source = @"
+using System;
+using System.Collections.Generic;
+
+class Sample
+{
+    Action _cached = () => { };
+    List<int> _list = new List<int>();
+    int[] _array = new int[0];
+    object _boxed = null;
+
+    void Update()
+    {
+        Action reference = _cached;
+        reference?.Invoke();
+        int count = 7;
+        string text = count.ToString();
+        Process(count);
+        foreach (var item in _list) { count += item; }
+        foreach (var item in _array) { count += item; }
+        IEnumerable<int> values = _list;
+        List<int> concrete = (List<int>)values;
+        int unboxed = (int)_boxed;
+        bool check = text == ""7"";
+        _ = check;
+    }
+
+    void Process(int value) { }
+}
+";
+		var diagnostics = AnalyzeHotPathAllocations(source);
+		Check(diagnostics.Count == 0, "reported non-allocating code in a hot-path method: " + DescribeDiagnostics(diagnostics));
+	}
+
+	static void HotPathAllocationRulesAreConfigurable()
+	{
+		var analyzer = new HotPathAllocationAnalyzer();
+		var rules = analyzer.SupportedDiagnostics;
+		Check(rules.Length == 3, $"expected 3 rules, got {rules.Length}");
+		Check(rules.Select(rule => rule.Id).Distinct().Count() == 3, "the rule IDs are not distinct");
+		Check(rules.Select(rule => rule.Id).OrderBy(id => id, StringComparer.Ordinal)
+			.SequenceEqual(new[] { HotPathAllocationAnalyzer.DelegateAllocationId, HotPathAllocationAnalyzer.InterfaceForeachId, HotPathAllocationAnalyzer.BoxingId }),
+			"unexpected rule IDs: " + string.Join(", ", rules.Select(rule => rule.Id)));
+		foreach (var rule in rules)
+		{
+			Check(rule.DefaultSeverity == DiagnosticSeverity.Info, $"{rule.Id} is not Info by default");
+			Check(rule.IsEnabledByDefault, $"{rule.Id} is disabled by default");
+		}
+
+		const string source = @"
+using System;
+using System.Collections.Generic;
+
+class Sample
+{
+    void Update()
+    {
+        Action a = () => { };
+        foreach (var item in (IEnumerable<int>)new List<int>()) { }
+        object boxed = 42;
+    }
+}
+";
+		var defaults = AnalyzeHotPathAllocations(source);
+		CheckDiagnosticCount(defaults, HotPathAllocationAnalyzer.DelegateAllocationId, 1);
+		CheckDiagnosticCount(defaults, HotPathAllocationAnalyzer.InterfaceForeachId, 1);
+		CheckDiagnosticCount(defaults, HotPathAllocationAnalyzer.BoxingId, 1);
+		Check(defaults.All(d => d.Severity == DiagnosticSeverity.Info), "default severity is not Info: " + DescribeDiagnostics(defaults));
+
+		const string config = @"root = true
+
+[*.cs]
+dotnet_diagnostic.OI0001.severity = none
+dotnet_diagnostic.OI0002.severity = warning
+dotnet_diagnostic.OI0003.severity = error
+";
+		var configured = AnalyzeHotPathAllocations(source, config);
+		CheckDiagnosticCount(configured, HotPathAllocationAnalyzer.DelegateAllocationId, 0);
+		CheckDiagnosticCount(configured, HotPathAllocationAnalyzer.InterfaceForeachId, 1);
+		CheckDiagnosticCount(configured, HotPathAllocationAnalyzer.BoxingId, 1);
+		var foreachDiagnostic = configured.Single(d => d.Id == HotPathAllocationAnalyzer.InterfaceForeachId);
+		Check(foreachDiagnostic.Severity == DiagnosticSeverity.Warning, "OI0002 was not configured as warning: " + foreachDiagnostic.Severity);
+		Check(foreachDiagnostic.DefaultSeverity == DiagnosticSeverity.Info, "OI0002 lost its Info default severity");
+		var boxingDiagnostic = configured.Single(d => d.Id == HotPathAllocationAnalyzer.BoxingId);
+		Check(boxingDiagnostic.Severity == DiagnosticSeverity.Error, "OI0003 was not configured as error: " + boxingDiagnostic.Severity);
+	}
+
+	static void ShipsTheHotPathAllocationAnalyzer()
+	{
+		const string analyzerFileName = "OpenIdea.Analyzers.dll";
+		var shipped = Path.Combine(PackageRoot, "Editor", "Analyzers~", analyzerFileName);
+		Check(File.Exists(shipped), "the package does not ship " + analyzerFileName);
+		using var stream = File.OpenRead(shipped);
+		using var pe = new PEReader(stream);
+		var reader = pe.GetMetadataReader();
+		var types = reader.TypeDefinitions
+			.Select(handle => reader.GetTypeDefinition(handle))
+			.Select(definition => reader.GetString(definition.Namespace) + "." + reader.GetString(definition.Name))
+			.ToList();
+		foreach (var type in new[]
+		{
+			typeof(HotPathAllocationAnalyzer),
+			typeof(AsmdefNamespaceRefactoringProvider),
+			typeof(MakeTypeNullableRefactoringProvider),
+			typeof(InitializeWithNullForgivingRefactoringProvider),
+		})
+		{
+			Check(types.Contains(type.Namespace + "." + type.Name),
+				"the shipped analyzer assembly is stale and does not contain " + type.FullName);
+		}
+
+		PackageInfo.ForAssembly = new PackageInfo { resolvedPath = PackageRoot };
+		try
+		{
+			var analyzer = OpenIdeaAnalyzers.AvailableAnalyzers().SingleOrDefault(candidate => candidate.FileName == analyzerFileName);
+			Check(analyzer != null, "the shipped analyzer was not discovered in Editor/Analyzers~");
+			var view = OpenIdeaSettingsPage.Capture("", "", false);
+			Check(view.Analyzers.Any(candidate => candidate.FileName == analyzerFileName),
+				"the shipped analyzer is missing from the External Tools analyzer list");
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
+		}
 	}
 
 	static void PersistsSettingsAndDescribesTheSettingsPage()
