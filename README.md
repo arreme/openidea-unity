@@ -66,6 +66,16 @@ therefore get their real namespace instead of the repository folder path. The pr
 namespace '…' (asmdef)** when a file has no namespace and **Change namespace to '…' (asmdef)** when its
 namespace differs, and offers nothing when it already matches.
 
+## Nullable refactorings
+
+The same `OpenIdea.Analyzers` assembly also provides nullable C# refactorings:
+
+- **Make type nullable** adds `?` to non-nullable reference type syntax when nullable annotations are
+  enabled, including fields, locals, properties, parameters and return types. It skips value types,
+  implicit `var`, and types that already have `?`.
+- **Initialize with null-forgiving operator** adds `= null!` to uninitialized non-nullable reference
+  fields, locals and auto-properties. Declarations that already have an initializer are left alone.
+
 ## License
 
 App-owned code is under the Apache-2.0 license. The project generator and the connection are adapted

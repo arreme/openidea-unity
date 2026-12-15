@@ -67,6 +67,8 @@ static class Program
 		Run(nameof(ComputesAsmdefNamespaces), ComputesAsmdefNamespaces);
 		Run(nameof(ComputesPackageAsmdefNamespaces), ComputesPackageAsmdefNamespaces);
 		Run(nameof(OffersAsmdefNamespaceRefactorings), OffersAsmdefNamespaceRefactorings);
+		Run(nameof(MakesTypesNullable), MakesTypesNullable);
+		Run(nameof(InitializesWithNullForgivingOperator), InitializesWithNullForgivingOperator);
 		Run(nameof(WritesTheEditorConfigFallbackWithoutAUnityAnalyzer), WritesTheEditorConfigFallbackWithoutAUnityAnalyzer);
 		Run(nameof(RemovesTheEditorConfigFallbackWhenTheBundledAnalyzerIsActive), RemovesTheEditorConfigFallbackWhenTheBundledAnalyzerIsActive);
 		Run(nameof(LeavesAUserConfiguredEditorConfigRuleAlone), LeavesAUserConfiguredEditorConfigRuleAlone);
@@ -590,6 +592,189 @@ static class Program
 		actions = NamespaceRefactorings(packagePath, "public class ToolBehaviour {}\n", out _);
 		Check(actions.Count == 1 && actions[0].Title == "Add namespace 'Example.Tool.Internal' (asmdef)",
 			"package source did not offer the asmdef namespace");
+	}
+
+	static List<CodeAction> NullableRefactorings(CodeRefactoringProvider provider, string source, TextSpan span,
+		NullableContextOptions nullableOptions, out DocumentId documentId)
+	{
+		using var workspace = new AdhocWorkspace();
+		var projectId = ProjectId.CreateNewId();
+		documentId = DocumentId.CreateNewId(projectId);
+		var solution = workspace.CurrentSolution
+			.AddProject(projectId, "TestProject", "TestProject", LanguageNames.CSharp)
+			.WithProjectParseOptions(projectId, new CSharpParseOptions(LanguageVersion.CSharp9))
+			.WithProjectCompilationOptions(projectId, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+				.WithNullableContextOptions(nullableOptions))
+			.AddMetadataReference(projectId, MetadataReference.CreateFromFile(typeof(object).Assembly.Location))
+			.AddDocument(documentId, "Test.cs", SourceText.From(source));
+		workspace.TryApplyChanges(solution);
+		var document = workspace.CurrentSolution.GetDocument(documentId);
+		var actions = new List<CodeAction>();
+		var context = new CodeRefactoringContext(document, span, actions.Add, CancellationToken.None);
+		provider.ComputeRefactoringsAsync(context).GetAwaiter().GetResult();
+		return actions;
+	}
+
+	static TextSpan SpanOf(string source, string text, int occurrence = 0)
+	{
+		var index = -1;
+		for (var i = 0; i <= occurrence; i++)
+		{
+			index = source.IndexOf(text, index + 1, StringComparison.Ordinal);
+			if (index < 0)
+				throw new Exception($"'{text}' was not found in the source");
+		}
+		return new TextSpan(index, text.Length);
+	}
+
+	static void MakesTypesNullable()
+	{
+		var provider = new MakeTypeNullableRefactoringProvider();
+		const string field = "#nullable enable\nclass Sample\n{\n    private string _name;\n}\n";
+		var actions = NullableRefactorings(provider, field, SpanOf(field, "string"), NullableContextOptions.Disable, out var documentId);
+		Check(actions.Count == 1, $"expected one refactoring, got {actions.Count}");
+		Check(actions[0].Title == MakeTypeNullableRefactoringProvider.Title, "wrong title: " + actions[0].Title);
+		var result = ApplyCodeAction(actions[0], documentId);
+		Check(result == "#nullable enable\nclass Sample\n{\n    private string? _name;\n}\n",
+			"field type was not made nullable: " + result.Replace("\r", "\\r").Replace("\n", "\\n"));
+
+		const string wholeFile = "#nullable enable\nusing System;\nclass Sample\n{\n    private string _name;\n}\n";
+		actions = NullableRefactorings(provider, wholeFile, new TextSpan(0, wholeFile.Length), NullableContextOptions.Disable, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring for a whole-file selection, got {actions.Count}");
+		Check(ApplyCodeAction(actions[0], documentId).Contains("private string? _name;"), "whole-file selection did not make the field nullable");
+
+		const string generic = "#nullable enable\nusing System.Collections.Generic;\nclass Sample\n{\n    private List<string> _items;\n}\n";
+		actions = NullableRefactorings(provider, generic, SpanOf(generic, "List<string>"), NullableContextOptions.Disable, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring for a generic type, got {actions.Count}");
+		result = ApplyCodeAction(actions[0], documentId);
+		Check(result.Contains("private List<string>? _items;"), "generic type was not made nullable:\n" + result);
+
+		const string array = "#nullable enable\nclass Sample\n{\n    private string[] _values;\n}\n";
+		actions = NullableRefactorings(provider, array, SpanOf(array, "string[]"), NullableContextOptions.Disable, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring for an array, got {actions.Count}");
+		Check(ApplyCodeAction(actions[0], documentId).Contains("private string[]? _values;"), "array type was not made nullable");
+
+		const string parameter = "#nullable enable\nclass Sample\n{\n    void Run(string value) { }\n}\n";
+		actions = NullableRefactorings(provider, parameter, SpanOf(parameter, "string"), NullableContextOptions.Disable, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring for a parameter, got {actions.Count}");
+		Check(ApplyCodeAction(actions[0], documentId).Contains("void Run(string? value)"), "parameter type was not made nullable");
+
+		// Value types, already nullable types and implicit types are not eligible.
+		const string valueType = "#nullable enable\nclass Sample\n{\n    private int _count;\n}\n";
+		Check(NullableRefactorings(provider, valueType, SpanOf(valueType, "int"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered to make a value type nullable");
+
+		const string existingNullable = "#nullable enable\nclass Sample\n{\n    private string? _name;\n}\n";
+		Check(NullableRefactorings(provider, existingNullable, SpanOf(existingNullable, "string?"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered to make an already nullable type nullable again");
+		Check(NullableRefactorings(provider, existingNullable, SpanOf(existingNullable, "string"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered a duplicate '?' inside an existing nullable type");
+
+		const string implicitType = "#nullable enable\nclass Sample\n{\n    void Run()\n    {\n        var value = \"x\";\n    }\n}\n";
+		Check(NullableRefactorings(provider, implicitType, SpanOf(implicitType, "var"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered to make an implicit type nullable");
+
+		const string variableName = "#nullable enable\nclass Sample\n{\n    private string _name;\n}\n";
+		Check(NullableRefactorings(provider, variableName, SpanOf(variableName, "_name"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered the refactoring on the variable name instead of its type");
+
+		const string creation = "#nullable enable\nusing System.Collections.Generic;\nclass Sample\n{\n    void Run() { var list = new List<string>(); }\n}\n";
+		Check(NullableRefactorings(provider, creation, SpanOf(creation, "List<string>"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered a nullable annotation in an object creation expression");
+
+		const string attribute = "#nullable enable\n[System.Serializable]\nclass Sample\n{\n}\n";
+		Check(NullableRefactorings(provider, attribute, SpanOf(attribute, "Serializable"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered a nullable annotation on an attribute name");
+
+		// Nullable annotations must be enabled, either by a directive or project options.
+		const string disabledContext = "class Sample\n{\n    private string _name;\n}\n";
+		Check(NullableRefactorings(provider, disabledContext, SpanOf(disabledContext, "string"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered a nullable annotation outside a nullable context");
+		const string disabledDirective = "#nullable disable\nclass Sample\n{\n    private string _name;\n}\n";
+		Check(NullableRefactorings(provider, disabledDirective, SpanOf(disabledDirective, "string"), NullableContextOptions.Enable, out _).Count == 0,
+			"offered a nullable annotation in a '#nullable disable' region");
+
+		actions = NullableRefactorings(provider, disabledContext, SpanOf(disabledContext, "string"), NullableContextOptions.Enable, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring with project nullable enabled, got {actions.Count}");
+		Check(ApplyCodeAction(actions[0], documentId).Contains("private string? _name;"), "project nullable context was not honored");
+	}
+
+	static void InitializesWithNullForgivingOperator()
+	{
+		var provider = new InitializeWithNullForgivingRefactoringProvider();
+
+		const string field = "#nullable enable\nclass Sample\n{\n    private string _name;\n}\n";
+		var actions = NullableRefactorings(provider, field, SpanOf(field, "_name"), NullableContextOptions.Disable, out var documentId);
+		Check(actions.Count == 1, $"expected one refactoring, got {actions.Count}");
+		Check(actions[0].Title == InitializeWithNullForgivingRefactoringProvider.Title, "wrong title: " + actions[0].Title);
+		var result = ApplyCodeAction(actions[0], documentId);
+		Check(result == "#nullable enable\nclass Sample\n{\n    private string _name = null!;\n}\n",
+			"field was not initialized with null!: " + result.Replace("\r", "\\r").Replace("\n", "\\n"));
+
+		const string local = "#nullable enable\nclass Sample\n{\n    void Run()\n    {\n        string value;\n    }\n}\n";
+		actions = NullableRefactorings(provider, local, SpanOf(local, "value"), NullableContextOptions.Disable, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring for a local, got {actions.Count}");
+		result = ApplyCodeAction(actions[0], documentId);
+		Check(result == "#nullable enable\nclass Sample\n{\n    void Run()\n    {\n        string value = null!;\n    }\n}\n",
+			"local was not initialized with null!: " + result.Replace("\r", "\\r").Replace("\n", "\\n"));
+
+		const string property = "#nullable enable\nclass Sample\n{\n    public string Name { get; set; }\n}\n";
+		actions = NullableRefactorings(provider, property, SpanOf(property, "Name"), NullableContextOptions.Disable, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring for a property, got {actions.Count}");
+		result = ApplyCodeAction(actions[0], documentId);
+		Check(result == "#nullable enable\nclass Sample\n{\n    public string Name { get; set; } = null!;\n}\n",
+			"property was not initialized with null!: " + result.Replace("\r", "\\r").Replace("\n", "\\n"));
+
+		const string getOnlyProperty = "#nullable enable\nclass Sample\n{\n    public string Name { get; }\n}\n";
+		actions = NullableRefactorings(provider, getOnlyProperty, SpanOf(getOnlyProperty, "Name"), NullableContextOptions.Disable, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring for a get-only property, got {actions.Count}");
+		Check(ApplyCodeAction(actions[0], documentId).Contains("public string Name { get; } = null!;"),
+			"get-only property was not initialized with null!");
+
+		// Value types, nullable types and declarations that already have an initializer are skipped.
+		const string valueType = "#nullable enable\nclass Sample\n{\n    private int _count;\n}\n";
+		Check(NullableRefactorings(provider, valueType, SpanOf(valueType, "_count"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! for a value type");
+
+		const string existingNullable = "#nullable enable\nclass Sample\n{\n    private string? _name;\n}\n";
+		Check(NullableRefactorings(provider, existingNullable, SpanOf(existingNullable, "_name"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! for a nullable type");
+
+		const string initializedField = "#nullable enable\nclass Sample\n{\n    private string _name = \"x\";\n}\n";
+		Check(NullableRefactorings(provider, initializedField, SpanOf(initializedField, "string"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! for an initialized field");
+		Check(NullableRefactorings(provider, initializedField, SpanOf(initializedField, "_name"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! when selecting an initialized field");
+
+		const string initializedLocal = "#nullable enable\nclass Sample\n{\n    void Run()\n    {\n        string value = \"x\";\n    }\n}\n";
+		Check(NullableRefactorings(provider, initializedLocal, SpanOf(initializedLocal, "value"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! for an initialized local");
+
+		const string existingNullForgiving = "#nullable enable\nclass Sample\n{\n    private string _name = null!;\n}\n";
+		Check(NullableRefactorings(provider, existingNullForgiving, SpanOf(existingNullForgiving, "_name"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! for a field that already uses null!");
+
+		const string initializedProperty = "#nullable enable\nclass Sample\n{\n    public string Name { get; set; } = \"x\";\n}\n";
+		Check(NullableRefactorings(provider, initializedProperty, SpanOf(initializedProperty, "Name"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! for an initialized property");
+
+		const string nonAutoProperty = "#nullable enable\nclass Sample\n{\n    public string Name { get { return \"\"; } set { } }\n}\n";
+		Check(NullableRefactorings(provider, nonAutoProperty, SpanOf(nonAutoProperty, "Name"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! for a property with accessor bodies");
+
+		const string expressionProperty = "#nullable enable\nclass Sample\n{\n    public string Name => \"\";\n}\n";
+		Check(NullableRefactorings(provider, expressionProperty, SpanOf(expressionProperty, "Name"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! for an expression-bodied property");
+
+		const string initializedVariable = "#nullable enable\nclass Sample\n{\n    void Run()\n    {\n        var value = \"x\";\n    }\n}\n";
+		Check(NullableRefactorings(provider, initializedVariable, SpanOf(initializedVariable, "var"), NullableContextOptions.Disable, out _).Count == 0,
+			"offered null! for an implicitly typed initialized variable");
+
+		// Project-level nullable annotations work without a directive.
+		const string projectNullable = "class Sample\n{\n    private string _name;\n}\n";
+		actions = NullableRefactorings(provider, projectNullable, SpanOf(projectNullable, "_name"), NullableContextOptions.Enable, out documentId);
+		Check(actions.Count == 1, $"expected one refactoring with project nullable enabled, got {actions.Count}");
+		Check(ApplyCodeAction(actions[0], documentId).Contains("private string _name = null!;"), "project nullable context was not honored");
 	}
 
 	static void PersistsSettingsAndDescribesTheSettingsPage()
