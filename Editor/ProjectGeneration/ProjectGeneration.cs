@@ -91,6 +91,9 @@ namespace OpenIdea.Unity.Editor
 		/// </param>
 		public bool SyncIfNeeded(IEnumerable<string> affectedFiles, IEnumerable<string> reimportedFiles)
 		{
+			if (!OpenIdeaSettings.FixGeneratedProjects)
+				return false;
+
 			using (solutionSyncMarker.Auto())
 			{
 				SetupProjectSupportedExtensions();
@@ -153,24 +156,19 @@ namespace OpenIdea.Unity.Editor
 
 			(m_AssemblyNameProvider as AssemblyNameProvider)?.ResetPackageInfoCache();
 
-			var externalCodeAlreadyGeneratedProjects = OnPreGeneratingCSProjectFiles();
-
-			if (!externalCodeAlreadyGeneratedProjects)
+			if (OpenIdeaSettings.FixGeneratedProjects)
 			{
-				GenerateAndWriteSolutionAndProjects();
+				var externalCodeAlreadyGeneratedProjects = OnPreGeneratingCSProjectFiles();
+
+				if (!externalCodeAlreadyGeneratedProjects)
+				{
+					GenerateAndWriteSolutionAndProjects();
+				}
+
+				OnGeneratedCSProjectFiles();
 			}
 
-			OnGeneratedCSProjectFiles();
-
-			OpenIdeaEditorConfig.Sync(ProjectDirectory, UnityAnalyzersSuppressUnusedMembers());
-		}
-
-		/// <summary>True when the package injects a Unity analyzer that suppresses IDE0051 precisely.</summary>
-		static bool UnityAnalyzersSuppressUnusedMembers()
-		{
-			if (OpenIdeaAnalyzers.Enabled && OpenIdeaAnalyzers.BundledPath() != null)
-				return true;
-			return VsCodeUnityAnalyzers().Length > 0;
+			OpenIdeaEditorConfig.Sync(ProjectDirectory, OpenIdeaAnalyzers.SuppressUnusedMembers());
 		}
 
 		public bool HasSolutionBeenGenerated()
@@ -635,14 +633,9 @@ namespace OpenIdea.Unity.Editor
 
 		private void SetAnalyzerAndSourceGeneratorProperties(Assembly assembly, ResponseFileData[] responseFileData, ProjectProperties properties)
 		{
-			// Microsoft.Unity.Analyzers bundled with this package, then the one from the VS Code Unity extension.
+			// Package analyzers selected in External Tools, then the one from the VS Code Unity extension.
 			var analyzers = new List<string>();
-			if (OpenIdeaAnalyzers.Enabled)
-			{
-				var bundled = OpenIdeaAnalyzers.BundledPath();
-				if (!string.IsNullOrEmpty(bundled))
-					analyzers.Add(bundled);
-			}
+			analyzers.AddRange(OpenIdeaAnalyzers.InjectedAnalyzerPaths());
 			analyzers.AddRange(VsCodeUnityAnalyzers());
 			var additionalFilePaths = new List<string>();
 			var rulesetPath = string.Empty;

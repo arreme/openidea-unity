@@ -23,11 +23,35 @@ namespace OpenIdea.Unity.Editor
 		const string CommentTwo = "# reported as unused by Roslyn (IDE0051).";
 		const string Rule = "dotnet_diagnostic.IDE0051.severity = none";
 
+		/// <summary>The outcome of a <see cref="Sync"/> or explicit settings-page update.</summary>
+		internal sealed class UpdateResult
+		{
+			internal UpdateResult(bool success, bool changed, string message)
+			{
+				Success = success;
+				Changed = changed;
+				Message = message;
+			}
+
+			internal bool Success { get; }
+			internal bool Changed { get; }
+			internal string Message { get; }
+		}
+
 		/// <summary>Writes or removes the fallback to match whether a Unity analyzer is injected.</summary>
 		public static void Sync(string projectRoot, bool analyzersSuppressUnusedMembers)
 		{
+			Update(projectRoot, analyzersSuppressUnusedMembers);
+		}
+
+		/// <summary>
+		/// Writes or removes the fallback and reports the outcome so the settings page can show feedback
+		/// for an explicit update.
+		/// </summary>
+		internal static UpdateResult Update(string projectRoot, bool analyzersSuppressUnusedMembers)
+		{
 			if (string.IsNullOrEmpty(projectRoot))
-				return;
+				return new UpdateResult(false, false, "No Unity project folder found.");
 
 			var path = Path.Combine(projectRoot, ".editorconfig");
 
@@ -39,12 +63,12 @@ namespace OpenIdea.Unity.Editor
 			catch (Exception exception)
 			{
 				Debug.LogWarning($"[OpenIDEA] Could not read '{path}': {exception.Message}");
-				return;
+				return new UpdateResult(false, false, $"Could not read .editorconfig: {exception.Message}");
 			}
 
 			var merged = SyncContent(existing, analyzersSuppressUnusedMembers);
 			if (string.Equals(merged, existing, StringComparison.Ordinal))
-				return;
+				return new UpdateResult(true, false, ".editorconfig is already up to date.");
 
 			try
 			{
@@ -53,10 +77,17 @@ namespace OpenIdea.Unity.Editor
 					analyzersSuppressUnusedMembers
 						? "[OpenIDEA] Removed the IDE0051 fallback from .editorconfig; the injected Unity analyzer suppresses it."
 						: "[OpenIDEA] Wrote the IDE0051 fallback to .editorconfig for Unity's reflection-driven code.");
+				return new UpdateResult(
+					true,
+					true,
+					analyzersSuppressUnusedMembers
+						? "Updated .editorconfig: removed the IDE0051 fallback."
+						: "Updated .editorconfig: added the IDE0051 fallback.");
 			}
 			catch (Exception exception)
 			{
 				Debug.LogWarning($"[OpenIDEA] Could not write '{path}': {exception.Message}");
+				return new UpdateResult(false, false, $"Could not write .editorconfig: {exception.Message}");
 			}
 		}
 
