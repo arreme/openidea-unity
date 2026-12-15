@@ -31,6 +31,14 @@ namespace OpenIdea.Unity.Editor
 			return UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(OpenIdeaEditor).Assembly)?.version ?? "0.0.0";
 		}
 
+		/// <summary>Regenerates the solution and project files, as the External Tools button and menu entry do.</summary>
+		internal static void RegenerateProjectFiles()
+		{
+#if !UNITY_MSBUILD_ENABLED
+			Generator.Sync();
+#endif
+		}
+
 		public CodeEditor.Installation[] Installations => Discovery.Installations();
 
 		public bool TryGetInstallationForPath(string editorPath, out CodeEditor.Installation installation)
@@ -119,7 +127,7 @@ namespace OpenIdea.Unity.Editor
 			var rect = EditorGUI.IndentedRect(EditorGUILayout.GetControlRect());
 			rect.width = 252;
 			if (GUI.Button(rect, "Regenerate project files"))
-				Generator.Sync();
+				RegenerateProjectFiles();
 
 			rect = EditorGUI.IndentedRect(EditorGUILayout.GetControlRect());
 			rect.width = 252;

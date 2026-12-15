@@ -17,6 +17,9 @@ Then pick OpenIDEA under **Preferences › External Tools › External Script Ed
 [Unity](https://github.com/l0ng-ai/openidea/blob/main/docs/en/languages/unity.mdx) in the OpenIDEA
 documentation for the rest.
 
+The **OpenIDEA › Unity** menu regenerates project files, runs the `.editorconfig` update explicitly
+and opens the package documentation.
+
 ## Connection to the Editor
 
 While OpenIDEA is the selected External Script Editor, the package listens on UDP port

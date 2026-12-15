@@ -15,6 +15,7 @@ using UnityEditor.Compilation;
 using UnityEditor.PackageManager;
 using UnityEngine;
 using Assembly = UnityEditor.Compilation.Assembly;
+using BindingFlags = System.Reflection.BindingFlags;
 using MessageType = OpenIdea.Unity.Editor.MessageType;
 
 static class Program
@@ -63,6 +64,9 @@ static class Program
 		Run(nameof(DisablesGeneratedProjectRewritesAndAnalyzerInjection), DisablesGeneratedProjectRewritesAndAnalyzerInjection);
 		Run(nameof(DiscoversAndInjectsSelectedPackageAnalyzers), DiscoversAndInjectsSelectedPackageAnalyzers);
 		Run(nameof(UpdatesEditorConfigFromTheSettingsPage), UpdatesEditorConfigFromTheSettingsPage);
+		Run(nameof(RegistersOpenIdeaMenuEntriesAndValidation), RegistersOpenIdeaMenuEntriesAndValidation);
+		Run(nameof(MenuRegeneratesProjectFilesAndUpdatesEditorConfig), MenuRegeneratesProjectFilesAndUpdatesEditorConfig);
+		Run(nameof(MenuOpensPackageDocumentation), MenuOpensPackageDocumentation);
 		Run(nameof(ShowsInstallationAndMsBuildMessages), ShowsInstallationAndMsBuildMessages);
 		Run(nameof(PicksTheNewestVsCodeUnityExtensionByVersion), PicksTheNewestVsCodeUnityExtensionByVersion);
 		Run(nameof(KeepsTheUncPrefixWhenCollapsingSeparators), KeepsTheUncPrefixWhenCollapsingSeparators);
@@ -572,6 +576,130 @@ static class Program
 			OpenIdeaSettings.FixGeneratedProjects = true;
 			OpenIdeaAnalyzers.Enabled = true;
 			OpenIdeaSettingsPage.ResetEditorConfigStatus();
+		}
+	}
+
+	static object InvokeMenuItem(string menuPath, bool validate)
+	{
+		var method = typeof(OpenIdeaMenu)
+			.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+			.SingleOrDefault(candidate => candidate.GetCustomAttributes(typeof(MenuItem), false)
+				.OfType<MenuItem>()
+				.Any(attribute => attribute.menuItem == menuPath && attribute.validate == validate));
+		Check(method != null, $"no {(validate ? "validation" : "command")} menu entry for '{menuPath}'");
+		return method.Invoke(null, null);
+	}
+
+	static void RegistersOpenIdeaMenuEntriesAndValidation()
+	{
+		Check(OpenIdeaMenu.MenuRoot == "OpenIDEA/Unity", "the menu root is not OpenIDEA/Unity");
+		NewProject();
+		PackageInfo.ForAssembly = new PackageInfo
+		{
+			documentationUrl = "https://example.test/openidea/unity",
+			resolvedPath = PackageRoot,
+		};
+		try
+		{
+			foreach (var path in new[]
+			{
+				OpenIdeaMenu.RegenerateProjectFilesMenu,
+				OpenIdeaMenu.UpdateEditorConfigMenu,
+				OpenIdeaMenu.OpenDocumentationMenu,
+			})
+			{
+				Check(path.StartsWith(OpenIdeaMenu.MenuRoot + "/", StringComparison.Ordinal), $"'{path}' is outside {OpenIdeaMenu.MenuRoot}");
+				Check((bool)InvokeMenuItem(path, true), $"the menu entry '{path}' is disabled");
+			}
+
+			var dataPath = Application.dataPath;
+			Application.dataPath = "";
+			try
+			{
+				Check(!(bool)InvokeMenuItem(OpenIdeaMenu.RegenerateProjectFilesMenu, true), "regeneration is enabled without a Unity project");
+				Check(!(bool)InvokeMenuItem(OpenIdeaMenu.UpdateEditorConfigMenu, true), "the .editorconfig update is enabled without a Unity project");
+			}
+			finally
+			{
+				Application.dataPath = dataPath;
+			}
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
+		}
+
+		Check(!(bool)InvokeMenuItem(OpenIdeaMenu.OpenDocumentationMenu, true), "documentation is enabled without a package");
+		Check(!OpenIdeaMenu.OpenDocumentation(), "documentation opened without a package");
+	}
+
+	static void MenuRegeneratesProjectFilesAndUpdatesEditorConfig()
+	{
+		NewPackageWithBundledAnalyzer();
+		OpenIdeaSettings.FixGeneratedProjects = true;
+		OpenIdeaAnalyzers.Enabled = false;
+		try
+		{
+			var root = NewProject(new ScriptCompilerOptions());
+			InvokeMenuItem(OpenIdeaMenu.RegenerateProjectFilesMenu, false);
+			Check(File.Exists(Path.Combine(root, "unity-app.slnx")), "the menu did not generate the solution");
+			Check(File.Exists(Path.Combine(root, "Assembly-CSharp.csproj")), "the menu did not generate the project files");
+
+			var path = Path.Combine(root, ".editorconfig");
+			const string existing = "root = true\n";
+			File.WriteAllText(path, existing);
+			InvokeMenuItem(OpenIdeaMenu.UpdateEditorConfigMenu, false);
+			Check(File.ReadAllText(path).Contains("dotnet_diagnostic.IDE0051.severity = none"), "the menu did not add the .editorconfig fallback");
+
+			OpenIdeaAnalyzers.Enabled = true;
+			InvokeMenuItem(OpenIdeaMenu.UpdateEditorConfigMenu, false);
+			Check(File.ReadAllText(path) == existing, "the menu did not remove the .editorconfig fallback:\n" + File.ReadAllText(path));
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
+			OpenIdeaSettings.FixGeneratedProjects = true;
+			OpenIdeaAnalyzers.Enabled = true;
+			OpenIdeaSettingsPage.ResetEditorConfigStatus();
+		}
+	}
+
+	static void MenuOpensPackageDocumentation()
+	{
+		const string documentationUrl = "https://example.test/openidea/unity";
+		PackageInfo.ForAssembly = new PackageInfo
+		{
+			documentationUrl = documentationUrl,
+			resolvedPath = PackageRoot,
+		};
+		try
+		{
+			var before = Application.OpenedURLs.Count;
+			InvokeMenuItem(OpenIdeaMenu.OpenDocumentationMenu, false);
+			Check(Application.OpenedURLs.Count == before + 1
+				&& Application.OpenedURLs[Application.OpenedURLs.Count - 1] == documentationUrl,
+				"the menu did not open the package documentation URL");
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
+		}
+
+		var dir = NewScratchFolder();
+		var readme = Path.Combine(dir, "README.md");
+		File.WriteAllText(readme, "# OpenIDEA Editor for Unity\n");
+		PackageInfo.ForAssembly = new PackageInfo { resolvedPath = dir };
+		try
+		{
+			var before = EditorUtility.OpenedWithDefaultApp.Count;
+			InvokeMenuItem(OpenIdeaMenu.OpenDocumentationMenu, false);
+			Check(EditorUtility.OpenedWithDefaultApp.Count == before + 1
+				&& EditorUtility.OpenedWithDefaultApp[EditorUtility.OpenedWithDefaultApp.Count - 1] == readme,
+				"the menu did not open the package README when no URL is configured");
+		}
+		finally
+		{
+			PackageInfo.ForAssembly = null;
 		}
 	}
 
